@@ -1,0 +1,10 @@
+{
+  "name": "btw",
+  "version": "1.0.0",
+  "description": "Side-question command /btw for Pi — a separate model instance answers a quick aside with the current conversation as context, without tools and without touching the main session or transcript.",
+  "author": {
+    "name": "trousev"
+  },
+  "license": "MIT",
+  "keywords": ["btw", "side-question", "aside", "pi", "context", "productivity"]
+}

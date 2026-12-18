@@ -20,6 +20,7 @@ import {
   writePluginConfig,
 } from "./pi/config.ts";
 import { createStatusline } from "./pi/statusline.ts";
+import btwPlugin from "./plugins/btw/pi.ts";
 import chromeDevtoolsPlugin from "./plugins/chrome-devtools/pi.ts";
 import productPlanningPlugin from "./plugins/product-planning/pi.ts";
 import stackPlugin from "./plugins/stack/pi.ts";
@@ -31,6 +32,7 @@ const USAGE =
   "Usage: /skillset [list | update | enable [plugin...] | disable [plugin...] | config [plugin] | statusline [on|off]]";
 
 const PLUGIN_ACTIVATORS: Record<string, (pi: ExtensionAPI) => void> = {
+  btw: btwPlugin,
   "chrome-devtools": chromeDevtoolsPlugin,
   "product-planning": productPlanningPlugin,
   stack: stackPlugin,
