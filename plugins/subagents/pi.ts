@@ -592,6 +592,7 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
       promptSnippet: "Delegate self-contained work to a background subagent with its own context",
       promptGuidelines: [
         "Use subagent with action run for self-contained exploration, research, or implementation that should stay out of the main context; do not poll running subagents, continue useful work until the completion message arrives.",
+        "Never announce that you are starting a subagent (or say \"I'll launch/run/delegate...\") unless you actually emit the subagent tool call in the same assistant message; a promise without a tool call ends the turn and the subagent is never started — if you say it, call the tool now.",
       ],
       parameters: Type.Object({
         action: Type.Optional(
