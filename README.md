@@ -37,6 +37,7 @@ Enabled plugins, statusline state, and plugin configuration are stored in `<agen
 | Plugin | Description |
 |--------|-------------|
 | [product-planning](plugins/product-planning/) | Interactive 4-step feature planning interview that produces comprehensive specs |
+| [subagents](plugins/subagents/) | Background subagents with isolated contexts that report results back automatically (Pi) |
 
 ## For Contributors
 

@@ -23,6 +23,7 @@ import { createStatusline } from "./pi/statusline.ts";
 import chromeDevtoolsPlugin from "./plugins/chrome-devtools/pi.ts";
 import productPlanningPlugin from "./plugins/product-planning/pi.ts";
 import stackPlugin from "./plugins/stack/pi.ts";
+import subagentsPlugin from "./plugins/subagents/pi.ts";
 
 const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url));
 const PLUGINS_DIR = join(PACKAGE_ROOT, "plugins");
@@ -33,6 +34,7 @@ const PLUGIN_ACTIVATORS: Record<string, (pi: ExtensionAPI) => void> = {
   "chrome-devtools": chromeDevtoolsPlugin,
   "product-planning": productPlanningPlugin,
   stack: stackPlugin,
+  subagents: subagentsPlugin,
 };
 
 interface PluginInfo {
