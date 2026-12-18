@@ -44,7 +44,7 @@
     {
       "name": "deepinfra",
       "source": "./plugins/deepinfra",
-      "description": "DeepInfra model provider for Pi — a curated fallback catalog of popular chat models that refreshes from DeepInfra's public model catalog with context, pricing, vision, and reasoning metadata.",
+      "description": "DeepInfra model provider for Pi — discovers models dynamically from DeepInfra's public model catalog with context, pricing, vision, and reasoning metadata, caching the last live catalog for offline use.",
       "version": "1.0.0",
       "tags": ["deepinfra", "provider", "models", "pi", "llm"]
     },

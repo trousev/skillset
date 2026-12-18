@@ -23,133 +23,6 @@ export interface DeepInfraChatModel {
 
 type JsonObject = Record<string, unknown>;
 
-function model(
-  id: string,
-  contextWindow: number,
-  input: ("text" | "image")[],
-  cost: { input: number; output: number; cacheRead: number; cacheWrite: number },
-): DeepInfraChatModel {
-  return {
-    type: "chat",
-    id,
-    name: id,
-    reasoning: true,
-    input,
-    cost,
-    contextWindow,
-    maxTokens: MAX_OUTPUT_TOKENS,
-  };
-}
-
-/**
- * Offline fallback catalog of popular current DeepInfra chat models.
- * Used before the first dynamic refresh and whenever the public catalog is unreachable.
- */
-export const STATIC_DEEPINFRA_MODELS: readonly DeepInfraChatModel[] = [
-  model("anthropic/claude-opus-5-5", 1_000_000, ["text", "image"], {
-    input: 4,
-    output: 20,
-    cacheRead: 0.2,
-    cacheWrite: 0,
-  }),
-  model("anthropic/claude-sonnet-5-5", 1_000_000, ["text", "image"], {
-    input: 2,
-    output: 10,
-    cacheRead: 0,
-    cacheWrite: 0,
-  }),
-  model("anthropic/claude-haiku-4-5", 200_000, ["text", "image"], {
-    input: 1,
-    output: 5,
-    cacheRead: 0,
-    cacheWrite: 0,
-  }),
-  model("deepseek-ai/DeepSeek-V4-Pro", 1_048_576, ["text"], {
-    input: 1.3,
-    output: 2.6,
-    cacheRead: 0.1,
-    cacheWrite: 0,
-  }),
-  model("deepseek-ai/DeepSeek-V4-Flash", 1_048_576, ["text"], {
-    input: 0.09,
-    output: 0.18,
-    cacheRead: 0.018,
-    cacheWrite: 0,
-  }),
-  model("deepseek-ai/DeepSeek-V4.1-Flash", 1_048_576, ["text", "image"], {
-    input: 0.2,
-    output: 0.6,
-    cacheRead: 0.006,
-    cacheWrite: 0,
-  }),
-  model("google/gemini-3.7-flash", 1_000_000, ["text", "image"], {
-    input: 0.75,
-    output: 3.75,
-    cacheRead: 0,
-    cacheWrite: 0,
-  }),
-  model("google/gemini-3.1-pro", 1_000_000, ["text", "image"], {
-    input: 2,
-    output: 12,
-    cacheRead: 0,
-    cacheWrite: 0,
-  }),
-  model("google/gemini-3.5-flash", 1_000_000, ["text", "image"], {
-    input: 1.5,
-    output: 9,
-    cacheRead: 0,
-    cacheWrite: 0,
-  }),
-  model("moonshotai/Kimi-K3", 1_048_576, ["text", "image"], {
-    input: 2.85,
-    output: 14.25,
-    cacheRead: 0.285,
-    cacheWrite: 0,
-  }),
-  model("moonshotai/Kimi-K3.1-Pro", 1_048_576, ["text", "image"], {
-    input: 2,
-    output: 10,
-    cacheRead: 0.2,
-    cacheWrite: 0,
-  }),
-  model("zai-org/GLM-5.3", 1_048_576, ["text"], {
-    input: 0.9,
-    output: 4,
-    cacheRead: 0.2,
-    cacheWrite: 0,
-  }),
-  model("zai-org/GLM-5.3-Flash", 1_048_576, ["text", "image"], {
-    input: 0.15,
-    output: 0.5,
-    cacheRead: 0.03,
-    cacheWrite: 0,
-  }),
-  model("Qwen/Qwen3.5-397B-A17B", 262_144, ["text", "image"], {
-    input: 0.45,
-    output: 3,
-    cacheRead: 0.22,
-    cacheWrite: 0,
-  }),
-  model("Qwen/Qwen4-Max", 1_000_000, ["text", "image"], {
-    input: 1.413,
-    output: 4.24,
-    cacheRead: 0.071,
-    cacheWrite: 0,
-  }),
-  model("openai/gpt-oss-120b", 131_072, ["text"], {
-    input: 0.037,
-    output: 0.17,
-    cacheRead: 0.0185,
-    cacheWrite: 0,
-  }),
-  model("openai/gpt-oss-20b", 131_072, ["text"], {
-    input: 0.03,
-    output: 0.14,
-    cacheRead: 0.015,
-    cacheWrite: 0,
-  }),
-];
-
 function cloneModels(models: readonly DeepInfraChatModel[]): DeepInfraChatModel[] {
   return models.map((entry) => ({
     ...entry,
@@ -303,15 +176,33 @@ function buildChatModel(
   };
 }
 
+type ListIdField = "id" | "model_name";
+
+function listResponseEntries(value: unknown): unknown[] | undefined {
+  if (Array.isArray(value)) return value;
+  const object = asObject(value);
+  return object !== undefined && Array.isArray(object.data) ? object.data : undefined;
+}
+
 function entriesFromListResponse(value: unknown): JsonObject[] {
-  const raw = Array.isArray(value) ? value : asObject(value)?.data;
-  return asArray(raw)
+  return (listResponseEntries(value) ?? [])
     .map(asObject)
     .filter((entry): entry is JsonObject => entry !== undefined);
 }
 
+function isAvailableListResponse(value: unknown, idField: ListIdField): boolean {
+  const rawEntries = listResponseEntries(value);
+  if (rawEntries === undefined) return false;
+  return rawEntries.every((rawEntry) => {
+    const entry = asObject(rawEntry);
+    const id = entry?.[idField];
+    return typeof id === "string" && id.trim().length > 0;
+  });
+}
+
 function buildCatalogIndex(value: unknown): Map<string, JsonObject> {
   const index = new Map<string, JsonObject>();
+  if (!isAvailableListResponse(value, "model_name")) return index;
   for (const entry of entriesFromListResponse(value)) {
     const id = typeof entry.model_name === "string" ? entry.model_name.trim() : "";
     if (id && !index.has(id)) index.set(id, entry);
@@ -323,16 +214,10 @@ function buildCatalogIndex(value: unknown): Map<string, JsonObject> {
  * Map DeepInfra's OpenAI-compatible model list and optional website catalog into Pi models.
  * Chat-only entries are kept; deprecated and replaced models are excluded.
  */
-function isAvailableListResponse(value: unknown): boolean {
-  if (Array.isArray(value)) return true;
-  const object = asObject(value);
-  return object !== undefined && Array.isArray(object.data);
-}
-
 export function mapDeepInfraModels(openAIResponse?: unknown, catalogResponse?: unknown): DeepInfraChatModel[] {
   const catalog = buildCatalogIndex(catalogResponse);
   const mapped = new Map<string, DeepInfraChatModel>();
-  const openAIListAvailable = isAvailableListResponse(openAIResponse);
+  const openAIListAvailable = isAvailableListResponse(openAIResponse, "id");
 
   for (const entry of entriesFromListResponse(openAIResponse)) {
     const id = typeof entry.id === "string" ? entry.id.trim() : "";
@@ -395,11 +280,18 @@ export interface RefreshDeepInfraModelsOptions {
   allowNetwork?: boolean;
   storedModels?: readonly unknown[];
   baseUrl?: string;
+  timeoutMs?: number;
   onNetworkModels?: (models: DeepInfraChatModel[]) => void | Promise<void>;
 }
 
-function requestSignal(signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+export interface DeepInfraPluginOptions {
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+function requestSignal(signal?: AbortSignal, timeoutMs = FETCH_TIMEOUT_MS): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
@@ -412,63 +304,142 @@ async function fetchJson(url: string, fetchImpl: typeof fetch, signal: AbortSign
     if (!response.ok) return undefined;
     return await response.json();
   } catch {
-    // Network failures, timeouts, and aborts fall back to the last known catalog.
+    // Network failures, timeouts, malformed bodies, and aborts are treated as unavailable.
     return undefined;
   }
+}
+
+interface DeepInfraLiveFetchResult {
+  succeeded: boolean;
+  models: DeepInfraChatModel[];
+}
+
+async function fetchLiveDeepInfraModels(options: {
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  baseUrl?: string;
+  timeoutMs?: number;
+} = {}): Promise<DeepInfraLiveFetchResult> {
+  const { signal } = options;
+  if (signal?.aborted) return { succeeded: false, models: [] };
+
+  const baseUrl = (options.baseUrl || DEEPINFRA_BASE_URL).replace(/\/+$/, "");
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const request = requestSignal(signal, options.timeoutMs);
+  const [openAIResponse, catalogResponse] = await Promise.all([
+    fetchJson(`${baseUrl}/models`, fetchImpl, request),
+    fetchJson(DEEPINFRA_CATALOG_URL, fetchImpl, request),
+  ]);
+  if (signal?.aborted) return { succeeded: false, models: [] };
+  const openAIListAvailable = isAvailableListResponse(openAIResponse, "id");
+  const catalogListAvailable = isAvailableListResponse(catalogResponse, "model_name");
+  if (!openAIListAvailable && !catalogListAvailable) {
+    return { succeeded: false, models: [] };
+  }
+  return { succeeded: true, models: mapDeepInfraModels(openAIResponse, catalogResponse) };
 }
 
 export async function refreshDeepInfraModels(
   options: RefreshDeepInfraModelsOptions = {},
 ): Promise<DeepInfraChatModel[]> {
-  const fallback = cloneModels(STATIC_DEEPINFRA_MODELS);
   const stored = restoreStoredDeepInfraModels(options.storedModels);
-  const lastKnown = stored.length > 0 ? stored : fallback;
-  const { signal, fetchImpl = globalThis.fetch, allowNetwork = true } = options;
-  if (!allowNetwork || signal?.aborted) return lastKnown;
+  const { signal, allowNetwork = true } = options;
+  if (!allowNetwork || signal?.aborted) return stored;
 
-  const baseUrl = (options.baseUrl || DEEPINFRA_BASE_URL).replace(/\/+$/, "");
-  const request = requestSignal(signal);
-  const [openAIResponse, catalogResponse] = await Promise.all([
-    fetchJson(`${baseUrl}/models`, fetchImpl, request),
-    fetchJson(DEEPINFRA_CATALOG_URL, fetchImpl, request),
-  ]);
-  if (signal?.aborted) return lastKnown;
+  const live = await fetchLiveDeepInfraModels({
+    signal,
+    fetchImpl: options.fetchImpl,
+    baseUrl: options.baseUrl,
+    timeoutMs: options.timeoutMs,
+  });
+  if (!live.succeeded || signal?.aborted) return stored;
 
-  const models = mapDeepInfraModels(openAIResponse, catalogResponse);
-  if (models.length === 0) return lastKnown;
-
+  const models = cloneModels(live.models);
   if (options.onNetworkModels) {
     try {
-      await options.onNetworkModels(models);
+      await options.onNetworkModels(cloneModels(models));
     } catch {
       // Persistence is best-effort; the live catalog still applies to this session.
     }
   }
-  if (signal?.aborted) return lastKnown;
+  if (signal?.aborted) return stored;
   return models;
 }
 
-export default function deepInfraPlugin(pi: ExtensionAPI) {
+export default async function deepInfraPlugin(
+  pi: ExtensionAPI,
+  options: DeepInfraPluginOptions = {},
+): Promise<void> {
+  const offline = process.env.PI_OFFLINE !== undefined;
+  let liveModels: DeepInfraChatModel[] | undefined;
+  if (!offline) {
+    const initial = await fetchLiveDeepInfraModels({
+      signal: options.signal,
+      fetchImpl: options.fetchImpl,
+      timeoutMs: options.timeoutMs,
+    });
+    if (initial.succeeded) liveModels = initial.models;
+  }
+
+  let pendingPersistModels: DeepInfraChatModel[] | undefined =
+    liveModels !== undefined ? cloneModels(liveModels) : undefined;
   pi.registerProvider(DEEPINFRA_PROVIDER_ID, {
     name: "DeepInfra",
     baseUrl: DEEPINFRA_BASE_URL,
     apiKey: "$DEEPINFRA_API_KEY",
     api: "openai-completions",
-    models: cloneModels(STATIC_DEEPINFRA_MODELS),
+    models: cloneModels(liveModels ?? []),
     async refreshModels(context) {
       const storedModels = restoreStoredDeepInfraModels(context.stored?.models);
+      if (context.signal?.aborted) return cloneModels(liveModels ?? storedModels);
+
+      if (!context.allowNetwork) {
+        if (liveModels !== undefined) {
+          const toPersist = pendingPersistModels;
+          if (toPersist !== undefined) {
+            try {
+              const published = await context.publish({
+                persist: {
+                  models: cloneModels(toPersist),
+                  checkedAt: Date.now(),
+                },
+              });
+              if (published !== false && pendingPersistModels === toPersist) {
+                pendingPersistModels = undefined;
+              }
+            } catch {
+              // Persistence is best-effort; the live catalog still applies to this session.
+            }
+          }
+          return cloneModels(liveModels);
+        }
+        return storedModels;
+      }
+
       return refreshDeepInfraModels({
         signal: context.signal,
         allowNetwork: context.allowNetwork,
         baseUrl: context.baseUrl,
-        storedModels,
+        fetchImpl: options.fetchImpl,
+        timeoutMs: options.timeoutMs,
+        storedModels: liveModels ?? storedModels,
         onNetworkModels: async (models) => {
-          await context.publish({
-            persist: {
-              models,
-              checkedAt: Date.now(),
-            },
-          });
+          const fetched = cloneModels(models);
+          let persisted = false;
+          try {
+            const published = await context.publish({
+              persist: {
+                models: fetched,
+                checkedAt: Date.now(),
+              },
+            });
+            persisted = published !== false;
+          } finally {
+            if (!context.signal.aborted) {
+              liveModels = fetched;
+              pendingPersistModels = persisted ? undefined : fetched;
+            }
+          }
         },
       });
     },

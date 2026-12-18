@@ -33,15 +33,17 @@ List available models with:
 pi --list-models
 ```
 
-Or pick one interactively with `/model` and search for `deepinfra` or a model ID such as `deepseek-ai/DeepSeek-V4-Pro`.
+Or pick one interactively with `/model` and search for `deepinfra`.
 
-## Dynamic catalog and fallback
+## Dynamic catalog and offline cache
 
-The plugin ships with a small offline fallback catalog of popular DeepInfra chat models. During model refresh it fetches:
+The plugin has no hardcoded or bundled model catalog. When Pi loads the plugin, it discovers models dynamically from:
 
 - `https://api.deepinfra.com/v1/openai/models` for model metadata, IDs, context windows, and pricing.
 - `https://api.deepinfra.com/models/list` for deprecation/replacement status and additional tags such as tools, reasoning, and multimodal input.
 
 Only current chat/text-generation models are kept; deprecated, replaced, embedding, image, video, audio, and other non-chat models are filtered out. Pricing is converted to USD per million tokens, and `maxTokens` is capped to a sensible output limit instead of copying a context-sized `max_tokens` value.
 
-The last successful live catalog is cached by Pi, so restarts and offline startup use it without an immediate network request. If a fetch fails, times out, or is aborted, the last cached catalog is kept; before any successful refresh, the static fallback models remain available. No API keys or secrets are logged.
+Discovery runs before provider registration so the live catalog is available at startup and to `pi --list-models`. Later refreshes use Pi's `refreshModels` hook with cancellation, timeout, and `context.allowNetwork` handling, and successful live catalogs are persisted through Pi's model store.
+
+The last successful live catalog is restored on offline startup and kept when a later fetch fails, times out, or is aborted. In Pi offline mode or when DeepInfra is unreachable, the provider still registers; it uses the cached live catalog if one exists, or an empty model list if there is no cache yet. There is no built-in fallback catalog. No API keys or secrets are logged.
