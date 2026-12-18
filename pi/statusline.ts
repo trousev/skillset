@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import {
+  ANSI_STRIKETHROUGH,
   computePrColor,
   extractPrRefs,
   hyperlink,
@@ -25,6 +26,7 @@ const COLORS = {
   yellow: "\x1b[33m",
   blue: "\x1b[34m",
   cyan: "\x1b[36m",
+  purple: PR_COLOR_ANSI.purple,
   lightGreen: PR_COLOR_ANSI.lightGreen,
   darkGreen: PR_COLOR_ANSI.darkGreen,
 } as const;
@@ -391,7 +393,8 @@ export function createStatusline(pi: ExtensionAPI): StatuslineController {
     let segment = "";
     if (pr) {
       const text = hyperlink(pr.url, `PR#${pr.n}`);
-      segment = COLORS[pr.color] + text + RST;
+      const strike = pr.color === "purple" ? ANSI_STRIKETHROUGH : "";
+      segment = COLORS[pr.color] + strike + text + RST;
     } else if (git?.branch) {
       const branch = git.branch.length > 24 ? `${git.branch.slice(0, 23)}…` : git.branch;
       segment = COLORS[git.dirty ? "yellow" : "cyan"] + branch + RST;
