@@ -31,9 +31,17 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 PLUGINS_DIR = os.path.join(REPO_ROOT, "plugins")
 MARKETPLACE_FILE = os.path.join(REPO_ROOT, ".claude-plugin", "marketplace.json")
 
+# Size limits follow the Agent Skills spec and Claude/Anthropic guidance:
+# - SKILL.md: <= 500 lines and < 5,000 tokens (progressive disclosure)
+# - description: 1-1,024 chars (~256 tokens)
+# - name: <= 64 chars
+# Token counts are estimated conservatively at 4 characters per token.
 MAX_SKILL_LINES = 500
+MAX_SKILL_TOKENS = 5000
 MAX_DESCRIPTION_LENGTH = 1024
+MAX_DESCRIPTION_TOKENS = 256
 MAX_NAME_LENGTH = 64
+CHARS_PER_TOKEN = 4
 
 FORBIDDEN_FRONTMATTER = {"license", "metadata", "version", "author", "triggers", "compatibility"}
 RESERVED_WORDS = {"anthropic", "claude", "codex", "copilot"}
@@ -67,6 +75,13 @@ def warn(msg: str) -> None:
 def read_file(path: str) -> str:
     with open(path, "r") as f:
         return f.read()
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate token count at 4 characters per token (ceil)."""
+    if not text:
+        return 0
+    return (len(text) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
 
 
 def parse_frontmatter(content: str) -> tuple[dict | None, str]:
@@ -246,6 +261,18 @@ def validate_skill_md(skill_dir: str) -> bool:
     else:
         ok(f"length: {len(lines)} lines")
 
+    # Size in tokens (estimated; see MAX_SKILL_TOKENS)
+    skill_tokens = estimate_tokens(content)
+    if skill_tokens > MAX_SKILL_TOKENS:
+        error(
+            f"SKILL.md too large (~{skill_tokens} tokens estimated at "
+            f"{CHARS_PER_TOKEN} chars/token > {MAX_SKILL_TOKENS} tokens); "
+            "move detailed reference material to references/ (progressive disclosure)"
+        )
+        all_ok = False
+    else:
+        ok(f"size: {len(content)} chars (~{skill_tokens} tokens, limit {MAX_SKILL_TOKENS})")
+
     # Security scan
     security_findings = check_security(skill_md, content)
     for finding in security_findings:
@@ -288,10 +315,29 @@ def validate_skill_md(skill_dir: str) -> bool:
         all_ok = False
     else:
         desc = meta["description"]
-        if len(desc) > MAX_DESCRIPTION_LENGTH:
-            error(f"Description too long ({len(desc)} > {MAX_DESCRIPTION_LENGTH})")
+        if not isinstance(desc, str):
+            error(f"Description must be a string (got {type(desc).__name__})")
             all_ok = False
-        ok(f"description: {len(desc)} chars")
+        elif not desc.strip():
+            error("Description must be non-empty")
+            all_ok = False
+        else:
+            if len(desc) > MAX_DESCRIPTION_LENGTH:
+                error(
+                    f"Description too long ({len(desc)} > {MAX_DESCRIPTION_LENGTH} chars)"
+                )
+                all_ok = False
+            desc_tokens = estimate_tokens(desc)
+            if desc_tokens > MAX_DESCRIPTION_TOKENS:
+                error(
+                    f"Description too large (~{desc_tokens} tokens estimated at "
+                    f"{CHARS_PER_TOKEN} chars/token > {MAX_DESCRIPTION_TOKENS} tokens)"
+                )
+                all_ok = False
+            ok(
+                f"description: {len(desc)} chars (~{desc_tokens} tokens, "
+                f"limit {MAX_DESCRIPTION_LENGTH} chars / {MAX_DESCRIPTION_TOKENS} tokens)"
+            )
 
     # Forbidden frontmatter fields
     for field in FORBIDDEN_FRONTMATTER:
