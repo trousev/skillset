@@ -28,7 +28,7 @@ Plugins are opt-in: a fresh install enables nothing. Manage them from inside Pi 
 - `/skillset disable [plugin...]` — disable plugins (interactive selector without arguments)
 - `/skillset update` — update the skillset package and reload
 - `/skillset config <plugin>` — configure plugin-specific settings (`chrome-devtools`)
-- `/skillset statusline [on|off]` — toggle the Claude-style statusline (PR/branch@repo ⋅ model@window ⋅ context ⋅ elapsed ⋅ spend)
+- `/skillset statusline [on|off]` — toggle the Claude-style statusline (PR/branch@repo ⋅ model@window ⋅ context ⋅ elapsed ⋅ spend ⋅ cache hit rate)
 
 Enabled plugins, statusline state, and plugin configuration are stored in `<agent-dir>/skillset.json`, so they survive updates.
 

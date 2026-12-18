@@ -161,9 +161,17 @@ function costColor(value: number): string {
   return COLORS.red;
 }
 
-function sessionSpend(ctx: ExtensionContext): number | null {
+interface SessionStats {
+  spend: number | null;
+  cacheHits: number;
+  promptTokens: number;
+}
+
+function sessionStats(ctx: ExtensionContext): SessionStats {
   let total = 0;
   let hasUsage = false;
+  let cacheHits = 0;
+  let promptTokens = 0;
   const fallbackModel = ctx.model?.id;
   for (const entry of ctx.sessionManager.getEntries()) {
     let usage: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } } | undefined;
@@ -189,11 +197,13 @@ function sessionSpend(ctx: ExtensionContext): number | null {
     }
     if (!usage) continue;
     hasUsage = true;
+    const miss = (usage.input ?? 0) + (usage.cacheWrite ?? 0);
+    const hit = usage.cacheRead ?? 0;
+    cacheHits += hit;
+    promptTokens += miss + hit;
 
     const rates = ratesFor(model);
     if (rates) {
-      const miss = (usage.input ?? 0) + (usage.cacheWrite ?? 0);
-      const hit = usage.cacheRead ?? 0;
       const out = usage.output ?? 0;
       const multiplier = atPeak(timestamp) ? 2 : 1;
       total += ((miss * rates.miss + hit * rates.hit + out * rates.out) * multiplier) / 1e6;
@@ -201,7 +211,11 @@ function sessionSpend(ctx: ExtensionContext): number | null {
       total += usage.cost?.total ?? 0;
     }
   }
-  return hasUsage && total > 0 ? total : null;
+  return {
+    spend: hasUsage && total > 0 ? total : null,
+    cacheHits,
+    promptTokens,
+  };
 }
 
 export interface StatuslineController {
@@ -341,11 +355,25 @@ export function createStatusline(pi: ExtensionAPI): StatuslineController {
       parts.push(`${DIM}${formatElapsed(elapsedMs / 1000)}${RST}`);
     }
 
-    const spent = sessionSpend(ctx);
-    if (spent !== null) {
-      const rounded = Math.round(spent * 100) / 100;
+    const stats = sessionStats(ctx);
+    if (stats.spend !== null) {
+      const rounded = Math.round(stats.spend * 100) / 100;
       const text = `$${rounded.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
       parts.push(`${costColor(rounded)}${text}${RST}`);
+    }
+
+    if (stats.promptTokens > 0 || stats.cacheHits > 0) {
+      const percent =
+        stats.promptTokens > 0 ? Math.max(0, Math.min(100, Math.round((stats.cacheHits / stats.promptTokens) * 100))) : 0;
+      const cacheColor =
+        percent === 0
+          ? DIM
+          : percent >= 70
+            ? COLORS.green
+            : percent >= 30
+              ? COLORS.yellow
+              : COLORS.red;
+      parts.push(`${DIM}cache ${cacheColor}${percent}%${RST}`);
     }
 
     if (ratesFor(modelId)) {
