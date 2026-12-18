@@ -208,7 +208,7 @@ async function openPluginMenu(ctx: ExtensionCommandContext, statusline: ReturnTy
         const current = items[selected];
         const description =
           current?.kind === "statusline"
-            ? "Claude-style statusline: PR/branch@repo ⋅ model@window ⋅ context ⋅ elapsed ⋅ spend"
+            ? "Claude-style statusline: PR/branch@repo ⋅ model@window ⋅ context ⋅ elapsed ⋅ spend ⋅ cache hit rate"
             : current?.plugin.description;
         if (description) {
           lines.push("");
