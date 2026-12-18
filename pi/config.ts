@@ -20,6 +20,7 @@ export const PLUGIN_CONFIG_FIELDS: Record<string, ConfigField[]> = {
 
 export interface SkillsetConfig {
   enabled: string[];
+  statusline: boolean;
   plugins: Record<string, Record<string, string>>;
 }
 
@@ -29,15 +30,16 @@ function configPath(): string {
 
 export function readConfig(): SkillsetConfig {
   const path = configPath();
-  if (!existsSync(path)) return { enabled: [], plugins: {} };
+  if (!existsSync(path)) return { enabled: [], statusline: false, plugins: {} };
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8"));
     return {
       enabled: Array.isArray(parsed?.enabled) ? parsed.enabled.filter((name: unknown): name is string => typeof name === "string") : [],
+      statusline: parsed?.statusline === true,
       plugins: parsed && typeof parsed.plugins === "object" && parsed.plugins ? parsed.plugins : {},
     };
   } catch {
-    return { enabled: [], plugins: {} };
+    return { enabled: [], statusline: false, plugins: {} };
   }
 }
 
@@ -58,6 +60,16 @@ export function isPluginEnabled(plugin: string): boolean {
 export function setEnabledPlugins(names: string[]): void {
   const config = readConfig();
   config.enabled = [...new Set(names)].sort();
+  writeConfig(config);
+}
+
+export function isStatuslineEnabled(): boolean {
+  return readConfig().statusline;
+}
+
+export function setStatuslineEnabled(enabled: boolean): void {
+  const config = readConfig();
+  config.statusline = enabled;
   writeConfig(config);
 }
 

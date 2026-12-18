@@ -12,18 +12,22 @@ import { Key, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import {
   enabledPlugins,
   isPluginEnabled,
+  isStatuslineEnabled,
   PLUGIN_CONFIG_FIELDS,
   readPluginConfig,
   setEnabledPlugins,
+  setStatuslineEnabled,
   writePluginConfig,
 } from "./pi/config.ts";
+import { createStatusline } from "./pi/statusline.ts";
 import chromeDevtoolsPlugin from "./plugins/chrome-devtools/pi.ts";
 import productPlanningPlugin from "./plugins/product-planning/pi.ts";
 import stackPlugin from "./plugins/stack/pi.ts";
 
 const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url));
 const PLUGINS_DIR = join(PACKAGE_ROOT, "plugins");
-const USAGE = "Usage: /skillset [list | update | enable [plugin...] | disable [plugin...] | config [plugin]]";
+const USAGE =
+  "Usage: /skillset [list | update | enable [plugin...] | disable [plugin...] | config [plugin] | statusline [on|off]]";
 
 const PLUGIN_ACTIVATORS: Record<string, (pi: ExtensionAPI) => void> = {
   "chrome-devtools": chromeDevtoolsPlugin,
@@ -155,44 +159,58 @@ async function togglePlugins(ctx: ExtensionCommandContext, args: string[], enabl
   await ctx.reload();
 }
 
-async function openPluginMenu(ctx: ExtensionCommandContext): Promise<void> {
+type MenuItem = { kind: "plugin"; plugin: PluginInfo } | { kind: "statusline" };
+
+async function openPluginMenu(ctx: ExtensionCommandContext, statusline: ReturnType<typeof createStatusline>): Promise<void> {
   if (ctx.mode !== "tui") {
     listPlugins(ctx);
     return;
   }
 
   const plugins = discoverPlugins();
-  if (plugins.length === 0) {
-    ctx.ui.notify("No skillset plugins found.", "info");
-    return;
-  }
+  const items: MenuItem[] = [...plugins.map((plugin) => ({ kind: "plugin" as const, plugin })), { kind: "statusline" }];
   const enabled = enabledPlugins();
-  let changed = false;
+  let statuslineOn = isStatuslineEnabled();
+  let pluginsChanged = false;
+  let statuslineChanged = false;
 
-  await ctx.ui.custom<boolean>((tui, theme, _kb, done) => {
+  const result = await ctx.ui.custom<{ plugins: boolean; statusline: boolean }>((tui, theme, _kb, done) => {
     let selected = 0;
     const maxVisible = 10;
 
     return {
       render(width: number): string[] {
         const lines: string[] = [];
-        lines.push(theme.fg("accent", theme.bold("Skillset plugins")));
+        lines.push(theme.fg("accent", theme.bold("Skillset settings")));
         lines.push("");
-        const start = Math.max(0, Math.min(selected - Math.floor(maxVisible / 2), plugins.length - maxVisible));
-        const end = Math.min(plugins.length, start + maxVisible);
+        const start = Math.max(0, Math.min(selected - Math.floor(maxVisible / 2), items.length - maxVisible));
+        const end = Math.min(items.length, start + maxVisible);
         for (let i = start; i < end; i++) {
-          const plugin = plugins[i];
-          const isEnabled = enabled.has(plugin.name);
-          const cursor = i === selected ? theme.fg("accent", "→ ") : "  ";
-          const box = isEnabled ? theme.fg("success", "[x]") : theme.fg("dim", "[ ]");
-          const label = `${plugin.name}${plugin.version ? ` v${plugin.version}` : ""}`;
-          const text = i === selected ? theme.bold(label) : label;
-          lines.push(truncateToWidth(`${cursor}${box} ${text}`, width));
+          const item = items[i];
+          const isSelected = i === selected;
+          const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
+          if (item.kind === "plugin") {
+            const plugin = item.plugin;
+            const isEnabled = enabled.has(plugin.name);
+            const box = isEnabled ? theme.fg("success", "[x]") : theme.fg("dim", "[ ]");
+            const label = `${plugin.name}${plugin.version ? ` v${plugin.version}` : ""}`;
+            const text = isSelected ? theme.bold(label) : label;
+            lines.push(truncateToWidth(`${cursor}${box} ${text}`, width));
+          } else {
+            const box = statuslineOn ? theme.fg("success", "[x]") : theme.fg("dim", "[ ]");
+            const label = "statusline";
+            const text = isSelected ? theme.bold(label) : label;
+            lines.push(truncateToWidth(`${cursor}${box} ${text}`, width));
+          }
         }
-        const current = plugins[selected];
-        if (current?.description) {
+        const current = items[selected];
+        const description =
+          current?.kind === "statusline"
+            ? "Claude-style statusline: PR/branch@repo ⋅ model@window ⋅ context ⋅ elapsed ⋅ spend"
+            : current?.plugin.description;
+        if (description) {
           lines.push("");
-          lines.push(theme.fg("dim", truncateToWidth(`  ${short(current.description, Math.max(20, width - 4))}`, width)));
+          lines.push(theme.fg("dim", truncateToWidth(`  ${short(description, Math.max(20, width - 4))}`, width)));
         }
         lines.push("");
         lines.push(theme.fg("dim", "  space toggle · enter/esc close"));
@@ -201,19 +219,24 @@ async function openPluginMenu(ctx: ExtensionCommandContext): Promise<void> {
       invalidate() {},
       handleInput(data: string) {
         if (matchesKey(data, Key.up)) {
-          selected = selected === 0 ? plugins.length - 1 : selected - 1;
+          selected = selected === 0 ? items.length - 1 : selected - 1;
         } else if (matchesKey(data, Key.down)) {
-          selected = selected === plugins.length - 1 ? 0 : selected + 1;
+          selected = selected === items.length - 1 ? 0 : selected + 1;
         } else if (matchesKey(data, Key.space)) {
-          const name = plugins[selected]?.name;
-          if (name) {
+          const item = items[selected];
+          if (item?.kind === "statusline") {
+            statuslineOn = !statuslineOn;
+            setStatuslineEnabled(statuslineOn);
+            statuslineChanged = true;
+          } else if (item?.kind === "plugin") {
+            const name = item.plugin.name;
             if (enabled.has(name)) enabled.delete(name);
             else enabled.add(name);
             setEnabledPlugins([...enabled]);
-            changed = true;
+            pluginsChanged = true;
           }
         } else if (matchesKey(data, Key.enter) || matchesKey(data, Key.escape) || matchesKey(data, "ctrl+c")) {
-          done(changed);
+          done({ plugins: pluginsChanged, statusline: statuslineChanged });
           return;
         }
         tui.requestRender();
@@ -221,7 +244,13 @@ async function openPluginMenu(ctx: ExtensionCommandContext): Promise<void> {
     };
   });
 
-  if (changed) {
+  if (result?.statusline && !result.plugins) {
+    if (statuslineOn) statusline.enable(ctx);
+    else statusline.disable(ctx);
+    ctx.ui.notify(statuslineOn ? "Statusline enabled." : "Statusline disabled.", "info");
+    return;
+  }
+  if (result?.plugins) {
     ctx.ui.notify(`Saved plugin selection (${enabled.size}/${plugins.length} enabled).`, "info");
     await ctx.reload();
   }
@@ -307,16 +336,42 @@ export default function skillsetManager(pi: ExtensionAPI) {
     PLUGIN_ACTIVATORS[plugin.name]?.(pi);
   }
 
+  const statusline = createStatusline(pi);
+  pi.on("session_start", async (_event, ctx) => {
+    if (isStatuslineEnabled()) statusline.enable(ctx);
+  });
+  pi.on("session_shutdown", async () => {
+    statusline.stop();
+  });
+  pi.on("turn_start", async (_event, ctx) => {
+    if (isStatuslineEnabled()) statusline.refresh(ctx);
+  });
+  pi.on("turn_end", async (_event, ctx) => {
+    if (isStatuslineEnabled()) statusline.refresh(ctx);
+  });
+  pi.on("agent_start", async () => {
+    if (isStatuslineEnabled()) statusline.agentStart();
+  });
+  pi.on("agent_settled", async () => {
+    if (isStatuslineEnabled()) statusline.agentSettled();
+  });
+
   pi.registerCommand("skillset", {
-    description: "Manage skillset plugins: list, update, enable, disable, config",
+    description: "Manage skillset plugins and statusline: list, update, enable, disable, config, statusline",
     getArgumentCompletions: (prefix) => {
       const [action, pluginName, ...rest] = prefix.trimStart().split(/\s+/);
       if (rest.length > 0) return null;
-      const actions = ["list", "update", "enable", "disable", "config"];
+      const actions = ["list", "update", "enable", "disable", "config", "statusline"];
       if (pluginName === undefined) {
         const matches = actions.filter((candidate) => candidate.startsWith(action ?? ""));
         return matches.length > 0
           ? matches.map((candidate) => ({ value: `${candidate} `, label: candidate }))
+          : null;
+      }
+      if (action === "statusline") {
+        const options = ["on", "off"].filter((candidate) => candidate.startsWith(pluginName));
+        return options.length > 0
+          ? options.map((candidate) => ({ value: `statusline ${candidate}`, label: candidate }))
           : null;
       }
       if (!["enable", "disable", "config"].includes(action ?? "")) return null;
@@ -331,7 +386,7 @@ export default function skillsetManager(pi: ExtensionAPI) {
       const [subcommand, ...rest] = args.trim().split(/\s+/).filter(Boolean);
       switch (subcommand) {
         case undefined:
-          await openPluginMenu(ctx);
+          await openPluginMenu(ctx, statusline);
           return;
         case "list":
           listPlugins(ctx);
@@ -346,9 +401,22 @@ export default function skillsetManager(pi: ExtensionAPI) {
           await togglePlugins(ctx, rest, false);
           return;
         case "config":
-          if (rest.length === 0) await openPluginMenu(ctx);
+          if (rest.length === 0) await openPluginMenu(ctx, statusline);
           else await configurePlugin(ctx, rest);
           return;
+        case "statusline": {
+          const arg = rest[0];
+          if (arg && arg !== "on" && arg !== "off") {
+            ctx.ui.notify("Usage: /skillset statusline [on|off]", "warning");
+            return;
+          }
+          const enable = arg === "on" ? true : arg === "off" ? false : !isStatuslineEnabled();
+          setStatuslineEnabled(enable);
+          if (enable) statusline.enable(ctx);
+          else statusline.disable(ctx);
+          ctx.ui.notify(enable ? "Statusline enabled." : "Statusline disabled.", "info");
+          return;
+        }
         default:
           ctx.ui.notify(`Unknown subcommand: ${subcommand}\n${USAGE}`, "warning");
           return;
