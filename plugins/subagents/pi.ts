@@ -20,6 +20,7 @@ const MAX_TASKS = 50;
 const MAX_STORED_CHARS = 200_000;
 const MAX_DELIVERED_CHARS = 6_000;
 const MAX_RESULT_CHARS = 12_000;
+const FINISHED_VISIBLE_MS = 30_000;
 
 type AgentSource = "builtin" | "user" | "project";
 type TaskStatus = "running" | "completed" | "failed" | "aborted";
@@ -50,6 +51,7 @@ interface Task {
   status: TaskStatus;
   background: boolean;
   notify: boolean;
+  sessionGeneration: number;
   startedAt: number;
   endedAt?: number;
   output: string;
@@ -64,6 +66,7 @@ interface Task {
   usage: Usage;
   proc?: ChildProcess;
   killTimer?: ReturnType<typeof setTimeout>;
+  expiryTimer?: ReturnType<typeof setTimeout>;
   stopRequested?: boolean;
   cleanup?: () => void;
 }
@@ -315,6 +318,7 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
   let nextId = 1;
   let shuttingDown = false;
   let registered = false;
+  let sessionGeneration = 0;
 
   function killProcess(task: Task): void {
     const proc = task.proc;
@@ -336,41 +340,66 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
   let widgetTimer: ReturnType<typeof setInterval> | undefined;
   const WIDGET_KEY = "subagent-status";
 
+  function isFinishedVisible(task: Task, now: number): boolean {
+    return task.status !== "running" && task.endedAt !== undefined && now - task.endedAt < FINISHED_VISIBLE_MS;
+  }
+
+  function hasVisibleTasks(): boolean {
+    const now = Date.now();
+    return Array.from(tasks.values()).some(
+      (task) => task.status === "running" || isFinishedVisible(task, now),
+    );
+  }
+
   function updateWidget(): void {
     if (shuttingDown || !activeCtx?.hasUI) return;
     if (tasks.size === 0) {
       activeCtx.ui.setWidget(WIDGET_KEY, undefined);
       return;
     }
+    const now = Date.now();
     const all = Array.from(tasks.values());
     const running = all.filter((task) => task.status === "running");
     const finished = all
-      .filter((task) => task.status !== "running")
+      .filter((task) => isFinishedVisible(task, now))
       .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0));
-    const visible = [...running, ...finished]
+    const visibleTasks = [...running, ...finished]
       .slice(0, 5)
-      .sort((a, b) => a.startedAt - b.startedAt)
-      .map(renderTaskLine);
-    activeCtx.ui.setWidget(WIDGET_KEY, visible, { placement: "belowEditor" });
+      .sort((a, b) => a.startedAt - b.startedAt);
+    if (visibleTasks.length === 0) {
+      activeCtx.ui.setWidget(WIDGET_KEY, undefined);
+      return;
+    }
+    activeCtx.ui.setWidget(WIDGET_KEY, visibleTasks.map(renderTaskLine), { placement: "belowEditor" });
   }
 
   function stopWidgetTimerIfIdle(): void {
     if (!widgetTimer) return;
-    const hasRunning = Array.from(tasks.values()).some((task) => task.status === "running");
-    if (hasRunning) return;
+    if (hasVisibleTasks()) return;
     clearInterval(widgetTimer);
     widgetTimer = undefined;
   }
 
   function ensureWidgetTimer(): void {
     if (widgetTimer || shuttingDown || !activeCtx?.hasUI) return;
-    const hasRunning = Array.from(tasks.values()).some((task) => task.status === "running");
-    if (!hasRunning) return;
+    if (!hasVisibleTasks()) return;
     widgetTimer = setInterval(() => {
       updateWidget();
       stopWidgetTimerIfIdle();
     }, 1000);
     widgetTimer.unref?.();
+  }
+
+  function scheduleFinishedExpiry(task: Task): void {
+    if (shuttingDown || task.sessionGeneration !== sessionGeneration) return;
+    if (task.expiryTimer) clearTimeout(task.expiryTimer);
+    task.expiryTimer = setTimeout(() => {
+      task.expiryTimer = undefined;
+      if (shuttingDown || task.sessionGeneration !== sessionGeneration) return;
+      updateWidget();
+      stopWidgetTimerIfIdle();
+    }, FINISHED_VISIBLE_MS);
+    task.expiryTimer.unref?.();
   }
 
   function startTask(
@@ -407,7 +436,9 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
         task.status = "failed";
         task.endedAt = Date.now();
         task.error = `Failed to prepare subagent prompt: ${error instanceof Error ? error.message : String(error)}`;
+        scheduleFinishedExpiry(task);
         updateWidget();
+        ensureWidgetTimer();
         stopWidgetTimerIfIdle();
         resolve();
         return;
@@ -451,7 +482,9 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
           task.status = "completed";
         }
 
+        scheduleFinishedExpiry(task);
         updateWidget();
+        ensureWidgetTimer();
         stopWidgetTimerIfIdle();
 
         if (!shuttingDown) {
@@ -571,6 +604,7 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
     if (tasks.size <= MAX_TASKS) return;
     for (const [id, task] of tasks) {
       if (task.status === "running") continue;
+      if (task.expiryTimer) clearTimeout(task.expiryTimer);
       tasks.delete(id);
       if (tasks.size <= MAX_TASKS) break;
     }
@@ -716,6 +750,7 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
           status: "running",
           background,
           notify: background,
+          sessionGeneration,
           startedAt: Date.now(),
           output: "",
           stderr: "",
@@ -762,6 +797,7 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    sessionGeneration++;
     shuttingDown = false;
     activeCtx = ctx;
     if (!registered) {
@@ -769,9 +805,11 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
       registerTool(ctx);
     }
     updateWidget();
+    ensureWidgetTimer();
   });
 
   pi.on("session_shutdown", async () => {
+    sessionGeneration++;
     shuttingDown = true;
     if (widgetTimer) {
       clearInterval(widgetTimer);
@@ -780,6 +818,10 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
     if (activeCtx?.hasUI) activeCtx.ui.setWidget(WIDGET_KEY, undefined);
     activeCtx = undefined;
     for (const task of tasks.values()) {
+      if (task.expiryTimer) {
+        clearTimeout(task.expiryTimer);
+        task.expiryTimer = undefined;
+      }
       if (task.status === "running") stopTask(task, false);
     }
   });

@@ -2,6 +2,19 @@ import { execFileSync } from "node:child_process";
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
+import {
+  computePrColor,
+  extractPrRefs,
+  hyperlink,
+  PR_COLOR_ANSI,
+  PR_POLL_INTERVAL_MS,
+  recordMentionedRefs,
+  renderPrWidget,
+  selectDuePrRefs,
+  type PrColor,
+  type PrRef,
+  type PrStatusData,
+} from "./pr-status.ts";
 
 const DIM = "\x1b[2m";
 const BOLD = "\x1b[1m";
@@ -12,8 +25,9 @@ const COLORS = {
   yellow: "\x1b[33m",
   blue: "\x1b[34m",
   cyan: "\x1b[36m",
+  lightGreen: PR_COLOR_ANSI.lightGreen,
+  darkGreen: PR_COLOR_ANSI.darkGreen,
 } as const;
-type ColorName = keyof typeof COLORS;
 
 // DeepSeek prices, USD per 1M tokens (api-docs.deepseek.com/quick_start/pricing).
 // Off-peak = half of these; peak is 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri.
@@ -37,7 +51,7 @@ interface GitInfo {
 interface PrInfo {
   n: number;
   url: string;
-  color: ColorName;
+  color: PrColor;
 }
 
 interface CacheEntry<T> {
@@ -223,10 +237,13 @@ export interface StatuslineController {
   disable(ctx?: ExtensionContext): void;
   stop(): void;
   refresh(ctx: ExtensionContext): void;
+  observe(value: unknown): void;
   agentStart(): void;
   agentSettled(): void;
 }
 
+const PR_JSON_FIELDS =
+  "number,url,state,isDraft,mergeable,reviewDecision,mergeStateStatus,statusCheckRollup,reviews";
 const gitCache = new Map<string, CacheEntry<GitInfo | null>>();
 const prCache = new Map<string, CacheEntry<PrInfo | null>>();
 const prInFlight = new Set<string>();
@@ -239,6 +256,106 @@ export function createStatusline(pi: ExtensionAPI): StatuslineController {
   let runStartedAt: number | null = null;
   let runElapsedMs: number | null = null;
 
+  const mentioned = new Map<string, PrRef>();
+  const mentionedStatus = new Map<string, CacheEntry<PrInfo | null>>();
+  const mentionedInFlight = new Set<string>();
+  let pollingMentioned = false;
+  let mentionPollAgain = false;
+  let lifecycleGeneration = 0;
+  let pollRunId = 0;
+
+  async function fetchPrData(repoSlug: string, selector: string, cwd: string): Promise<PrStatusData | null> {
+    try {
+      const result = await pi.exec(
+        "gh",
+        ["pr", "view", selector, "--json", PR_JSON_FIELDS, "-R", repoSlug],
+        { cwd, timeout: 15_000 },
+      );
+      if (result.code !== 0 || !result.stdout.trim()) return null;
+      return JSON.parse(result.stdout) as PrStatusData;
+    } catch {
+      return null;
+    }
+  }
+
+  function collectMentions(value: unknown): boolean {
+    const result = recordMentionedRefs(mentioned, extractPrRefs(value));
+    for (const key of result.evicted) {
+      mentionedStatus.delete(key);
+      mentionedInFlight.delete(key);
+    }
+    return result.added > 0 || result.evicted.length > 0;
+  }
+
+  function scanSessionMentions(ctx: ExtensionContext): boolean {
+    let added = false;
+    for (const entry of ctx.sessionManager.getEntries()) {
+      if (entry.type === "message") {
+        added = collectMentions(entry.message) || added;
+      } else if (entry.type === "custom_message") {
+        added = collectMentions(entry.content) || added;
+      } else if (entry.type === "compaction" || entry.type === "branch_summary") {
+        added = collectMentions(entry.summary) || added;
+      } else if (entry.type === "context_edit" && entry.replacement) {
+        added = collectMentions(entry.replacement.content) || added;
+      }
+    }
+    return added;
+  }
+
+  async function pollMentioned(): Promise<void> {
+    if (!active) return;
+    if (pollingMentioned) {
+      mentionPollAgain = true;
+      return;
+    }
+    pollingMentioned = true;
+    const generation = lifecycleGeneration;
+    const runId = ++pollRunId;
+    try {
+      do {
+        mentionPollAgain = false;
+        const ctx = activeCtx;
+        if (!ctx || !active || generation !== lifecycleGeneration || mentioned.size === 0) break;
+        const due = selectDuePrRefs(
+          [...mentioned.values()],
+          mentionedStatus,
+          mentionedInFlight,
+          Date.now(),
+          PR_POLL_INTERVAL_MS,
+        );
+        for (const ref of due) {
+          if (!active || generation !== lifecycleGeneration) break;
+          mentionedInFlight.add(ref.key);
+          const requestedAt = Date.now();
+          const previous = mentionedStatus.get(ref.key)?.value ?? null;
+          // Record the request start time even on failure so errors do not trigger retry storms.
+          mentionedStatus.set(ref.key, { at: requestedAt, value: previous });
+          try {
+            const data = await fetchPrData(`${ref.owner}/${ref.repo}`, String(ref.number), ctx.cwd);
+            if (data && active && generation === lifecycleGeneration && mentioned.has(ref.key)) {
+              mentionedStatus.set(ref.key, {
+                at: requestedAt,
+                value: {
+                  n: data.number ?? ref.number,
+                  url: data.url || ref.url,
+                  color: computePrColor(data),
+                },
+              });
+            }
+          } finally {
+            if (generation === lifecycleGeneration) {
+              mentionedInFlight.delete(ref.key);
+              tui?.requestRender();
+            }
+          }
+        }
+      } while (mentionPollAgain && active && generation === lifecycleGeneration);
+    } finally {
+      if (pollRunId === runId) pollingMentioned = false;
+    }
+  }
+
   async function refreshPr(ctx: ExtensionContext, maxAgeMs: number): Promise<void> {
     const git = getGitInfo(ctx.cwd);
     if (!git || !git.repoSlug || !git.branch) return;
@@ -249,55 +366,15 @@ export function createStatusline(pi: ExtensionAPI): StatuslineController {
 
     prInFlight.add(key);
     try {
-      let pr: PrInfo | null = null;
-      try {
-        const result = await pi.exec(
-          "gh",
-          [
-            "pr",
-            "view",
-            git.branch,
-            "--json",
-            "number,url,state,isDraft,mergeable,reviewDecision,mergeStateStatus",
-            "-R",
-            git.repoSlug,
-          ],
-          { cwd: ctx.cwd, timeout: 15_000 },
-        );
-        if (result.code === 0 && result.stdout.trim()) {
-          const data = JSON.parse(result.stdout);
-          const state = data.state;
-          const draft = data.isDraft === true;
-          const mergeable = data.mergeable ?? "";
-          const review = data.reviewDecision ?? "";
-          const mergeState = data.mergeStateStatus ?? "";
-          let color: ColorName = "yellow";
-          if (state === "MERGED") color = "yellow";
-          else if (
-            state === "CLOSED" ||
-            mergeable === "CONFLICTING" ||
-            review === "CHANGES_REQUESTED" ||
-            review === "REJECTED" ||
-            mergeState === "BLOCKED" ||
-            mergeState === "DIRTY"
-          ) {
-            color = "red";
-          } else if (
-            review === "APPROVED" &&
-            mergeable === "MERGEABLE" &&
-            ["CLEAN", "HAS_HOOKS", "UNKNOWN", ""].includes(mergeState)
-          ) {
-            color = "green";
-          } else if (draft || mergeState === "UNSTABLE") {
-            color = "yellow";
-          } else if (state === "OPEN" && (mergeable === "MERGEABLE" || mergeable === "UNKNOWN")) {
-            color = "blue";
+      const previous = cached?.value ?? null;
+      const data = await fetchPrData(git.repoSlug, git.branch, ctx.cwd);
+      const pr: PrInfo | null = data
+        ? {
+            n: data.number ?? 0,
+            url: data.url ?? "",
+            color: computePrColor(data),
           }
-          pr = { n: data.number, url: data.url ?? "", color };
-        }
-      } catch {
-        pr = null;
-      }
+        : previous;
       prCache.set(key, { at: Date.now(), value: pr });
       tui?.requestRender();
     } finally {
@@ -313,7 +390,7 @@ export function createStatusline(pi: ExtensionAPI): StatuslineController {
 
     let segment = "";
     if (pr) {
-      const text = pr.url ? `\x1b]8;;${pr.url}\x1b\\PR#${pr.n}\x1b]8;;\x1b\\` : `PR#${pr.n}`;
+      const text = hyperlink(pr.url, `PR#${pr.n}`);
       segment = COLORS[pr.color] + text + RST;
     } else if (git?.branch) {
       const branch = git.branch.length > 24 ? `${git.branch.slice(0, 23)}…` : git.branch;
@@ -327,6 +404,12 @@ export function createStatusline(pi: ExtensionAPI): StatuslineController {
       parts.push(segment ? `${segment}@${BOLD}${repoText}${RST}` : `${BOLD}${repoText}${RST}`);
     } else if (segment) {
       parts.push(segment);
+    }
+
+    if (mentioned.size > 0) {
+      parts.push(
+        renderPrWidget([...mentioned.values()], (ref) => mentionedStatus.get(ref.key)?.value?.color ?? "blue"),
+      );
     }
 
     const model = ctx.model;
@@ -406,16 +489,26 @@ export function createStatusline(pi: ExtensionAPI): StatuslineController {
       };
     });
 
-    refreshPr(ctx, 0);
+    if (scanSessionMentions(ctx)) {
+      tui?.requestRender();
+    }
+    void pollMentioned();
+    void refreshPr(ctx, 0);
     timer = setInterval(() => {
       if (!active || !activeCtx) return;
-      refreshPr(activeCtx, 60_000);
+      void refreshPr(activeCtx, PR_POLL_INTERVAL_MS);
+      void pollMentioned();
       tui?.requestRender();
     }, 1000);
   }
 
   function disable(ctx?: ExtensionContext): void {
     active = false;
+    lifecycleGeneration++;
+    pollRunId++;
+    pollingMentioned = false;
+    mentionPollAgain = false;
+    mentionedInFlight.clear();
     activeCtx = undefined;
     tui = undefined;
     if (timer) {
@@ -430,13 +523,23 @@ export function createStatusline(pi: ExtensionAPI): StatuslineController {
     disable,
     stop() {
       disable();
+      mentioned.clear();
+      mentionedStatus.clear();
+      mentionedInFlight.clear();
       runStartedAt = null;
       runElapsedMs = null;
     },
     refresh(ctx: ExtensionContext) {
       gitCache.delete(ctx.cwd);
-      refreshPr(ctx, 10_000);
+      void refreshPr(ctx, PR_POLL_INTERVAL_MS);
+      void pollMentioned();
       tui?.requestRender();
+    },
+    observe(value: unknown) {
+      if (!active) return;
+      if (!collectMentions(value)) return;
+      tui?.requestRender();
+      void pollMentioned();
     },
     agentStart() {
       if (runStartedAt === null) runStartedAt = Date.now();
