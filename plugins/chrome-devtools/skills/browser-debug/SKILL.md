@@ -15,7 +15,8 @@ your tool list, say exactly that, and ask the user to check `/mcp` for the
 
 ## The tools
 
-The server exposes ~29 tools under the prefix `mcp__plugin_chrome-devtools_chrome-devtools__`.
+The server exposes ~29 tools. In Claude Code the prefix is
+`mcp__plugin_chrome-devtools_chrome-devtools__`; in Pi it is `mcp__chrome-devtools__`.
 Core ones:
 
 | Tool | Use it for |
@@ -83,8 +84,9 @@ visual problem that "looks wrong".
 
 Environment overrides, if the user wants them (they take effect on the next session):
 `CHROME_DEVTOOLS_BROWSER`, `CHROME_DEVTOOLS_USER_DATA_DIR`, `CHROME_DEVTOOLS_HEADLESS=1|0`,
-`CHROME_DEVTOOLS_MCP_VERSION`. Diagnostics from the launcher go to stderr — they appear in
-`/mcp` server details, not in your context.
+`CHROME_DEVTOOLS_MCP_VERSION`. In Pi, set them with `/skillset config chrome-devtools`.
+Diagnostics from the launcher go to stderr — they appear in `/mcp` server details, not in
+your context.
 
 ## Core loop
 
