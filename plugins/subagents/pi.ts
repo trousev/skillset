@@ -666,13 +666,14 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
       label: "Subagent",
       description: [
         "Delegate work to a subagent with its own isolated context window.",
-        'action "run" starts a task in the background by default and its result is delivered automatically when it finishes.',
+        'action "run" starts a task in the background by default and its result is delivered automatically when it finishes; background runs never block and must not be waited or polled for.',
         'Use "status" to list/show tasks, "result" to read a task output, "stop" to cancel a running task.',
+        'Set background:false only when the task explicitly requires waiting for the result in the same turn.',
         `Available agents: ${agentList}.`,
       ].join(" "),
-      promptSnippet: "Delegate self-contained work to a background subagent with its own context",
+      promptSnippet: "Delegate self-contained work to a background subagent with its own context; never wait or poll for it",
       promptGuidelines: [
-        "Use subagent with action run for self-contained exploration, research, or implementation that should stay out of the main context; do not poll running subagents, continue useful work until the completion message arrives.",
+        "Use subagent with action run for self-contained exploration, research, or implementation that should stay out of the main context. After starting a subagent in the background, do not wait for it or block the current turn: either continue with other useful work, or end your turn with a brief status/answer for the user (including the agent's id and name). NEVER poll or wait in a loop for a still-running background task: do not call status/result repeatedly while it runs, and do not use sleep, polling, or shell waits to block until it finishes. Its result is delivered automatically as a follow-up notification when it finishes; do not request result for the running task on your own initiative, read it after the completion notification arrives (or once status shows the task is already completed). A single status call (e.g. listing tasks or checking one id) or a single result call in direct response to an explicit user request or for an unknown task id is allowed. Use background:false only when the task explicitly requires waiting for the result in the same turn.",
         "Never announce that you are starting a subagent (or say \"I'll launch/run/delegate...\") unless you actually emit the subagent tool call in the same assistant message; a promise without a tool call ends the turn and the subagent is never started — if you say it, call the tool now.",
       ],
       parameters: Type.Object({
@@ -687,7 +688,7 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
         task: Type.Optional(Type.String({ description: 'Task description for action "run".' })),
         id: Type.Optional(Type.String({ description: 'Task id for "status", "result", or "stop".' })),
         background: Type.Optional(
-          Type.Boolean({ description: 'For "run": run in background (default true). Set false to wait for the result.' }),
+          Type.Boolean({ description: 'For "run": run in background (default true). Set false only when the task explicitly requires waiting for the result in the same turn.' }),
         ),
       }),
 
@@ -828,7 +829,7 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
             content: [
               {
                 type: "text",
-                text: `Started background subagent ${id} (${agent.name}). Its result will be delivered automatically when it finishes.`,
+                text: `Started background subagent ${id} (${agent.name}). Its result will be delivered automatically as a follow-up notification when it finishes. Do not wait for it or block the current turn: either continue with other useful work, or end your turn with a brief status/answer for the user (including the agent's id and name). Do not poll or wait in a loop for the still-running task (no repeated status/result calls, sleep, polling, or shell waits), and do not request result for the running task on your own initiative; read its result after the completion notification arrives (or once status shows the task is already completed). A single status call (e.g. listing tasks or checking one id) or a single result call in direct response to an explicit user request or for an unknown task id is allowed.`,
               },
             ],
             details: { id, agent: agent.name },
