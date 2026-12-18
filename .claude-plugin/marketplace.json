@@ -28,6 +28,13 @@
       "tags": ["stack", "pr", "workflow", "git", "ci", "review"]
     },
     {
+      "name": "subagents",
+      "source": "./plugins/subagents",
+      "description": "Background subagents for Pi — each runs in its own isolated context and reports back when done. Ships with scout, worker, and reviewer agents plus user and project agent discovery.",
+      "version": "1.0.0",
+      "tags": ["subagents", "agents", "background", "delegation", "pi"]
+    },
+    {
       "name": "chrome-devtools",
       "source": "./plugins/chrome-devtools",
       "description": "Chrome DevTools MCP wired to a local browser — chromium by default, chrome as fallback. Resolves the browser path and a confinement-safe persistent profile automatically, so the AI can navigate, screenshot, run JavaScript, and read console and network data instead of guessing.",

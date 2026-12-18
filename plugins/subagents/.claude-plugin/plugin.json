@@ -1,0 +1,10 @@
+{
+  "name": "subagents",
+  "version": "1.0.0",
+  "description": "Background subagents for Pi — each runs in its own isolated context and reports back to the main agent when done. Ships with scout, worker, and reviewer agents plus user and project agent discovery.",
+  "author": {
+    "name": "trousev"
+  },
+  "license": "MIT",
+  "keywords": ["subagent", "agents", "background", "delegation", "pi"]
+}

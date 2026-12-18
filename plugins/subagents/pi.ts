@@ -1,0 +1,785 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  CONFIG_DIR_NAME,
+  getAgentDir,
+  parseFrontmatter,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+const pluginRoot = path.dirname(fileURLToPath(import.meta.url));
+const DEPTH_ENV = "SKILLSET_SUBAGENT_DEPTH";
+const MAX_DEPTH = 3;
+const MAX_RUNNING = 8;
+const MAX_TASKS = 50;
+const MAX_STORED_CHARS = 200_000;
+const MAX_DELIVERED_CHARS = 6_000;
+const MAX_RESULT_CHARS = 12_000;
+
+type AgentSource = "builtin" | "user" | "project";
+type TaskStatus = "running" | "completed" | "failed" | "aborted";
+
+interface AgentConfig {
+  name: string;
+  description: string;
+  tools?: string[];
+  model?: string;
+  systemPrompt: string;
+  source: AgentSource;
+  filePath?: string;
+}
+
+interface Usage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  totalTokens: number;
+  cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+}
+
+interface Task {
+  id: string;
+  agent: string;
+  task: string;
+  status: TaskStatus;
+  background: boolean;
+  notify: boolean;
+  startedAt: number;
+  endedAt?: number;
+  output: string;
+  error?: string;
+  stderr: string;
+  lastActivity?: string;
+  turns: number;
+  model?: string;
+  provider?: string;
+  contextWindow: number;
+  stopReason?: string;
+  usage: Usage;
+  proc?: ChildProcess;
+  killTimer?: ReturnType<typeof setTimeout>;
+  stopRequested?: boolean;
+  cleanup?: () => void;
+}
+
+const TOOL_ALIASES: Record<string, string> = {
+  read: "read",
+  write: "write",
+  edit: "edit",
+  bash: "bash",
+  grep: "grep",
+  find: "find",
+  glob: "find",
+  ls: "ls",
+};
+
+const GENERAL_AGENT: AgentConfig = {
+  name: "general",
+  description: "General-purpose Pi agent with all default tools.",
+  systemPrompt: "",
+  source: "builtin",
+};
+
+function zeroUsage(): Usage {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+}
+
+function parseToolList(value: unknown): string[] | undefined {
+  const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+  const tools = raw
+    .filter((t): t is string => typeof t === "string")
+    .map((t) => TOOL_ALIASES[t.trim().toLowerCase()] ?? t.trim().toLowerCase())
+    .filter(Boolean);
+  return tools.length > 0 ? tools : undefined;
+}
+
+function loadAgents(dir: string, source: AgentSource): AgentConfig[] {
+  if (!fs.existsSync(dir)) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const agents: AgentConfig[] = [];
+  for (const entry of entries) {
+    if (!entry.name.endsWith(".md")) continue;
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    const filePath = path.join(dir, entry.name);
+    let content: string;
+    try {
+      content = fs.readFileSync(filePath, "utf-8");
+    } catch {
+      continue;
+    }
+    const { frontmatter, body } = parseFrontmatter<Record<string, unknown>>(content);
+    if (typeof frontmatter.name !== "string" || typeof frontmatter.description !== "string") continue;
+    agents.push({
+      name: frontmatter.name,
+      description: frontmatter.description,
+      tools: parseToolList(frontmatter.tools),
+      model: typeof frontmatter.model === "string" ? frontmatter.model : undefined,
+      systemPrompt: body,
+      source,
+      filePath,
+    });
+  }
+  return agents;
+}
+
+function findProjectAgentsDir(cwd: string): string | null {
+  let current = cwd;
+  while (true) {
+    const candidate = path.join(current, CONFIG_DIR_NAME, "agents");
+    try {
+      if (fs.statSync(candidate).isDirectory()) return candidate;
+    } catch {
+      // keep walking up
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function discoverAgents(cwd: string, trusted: boolean): AgentConfig[] {
+  const map = new Map<string, AgentConfig>();
+  map.set(GENERAL_AGENT.name, GENERAL_AGENT);
+  for (const agent of loadAgents(path.join(pluginRoot, "agents"), "builtin")) map.set(agent.name, agent);
+  for (const agent of loadAgents(path.join(getAgentDir(), "agents"), "user")) map.set(agent.name, agent);
+  if (trusted) {
+    const projectDir = findProjectAgentsDir(cwd);
+    if (projectDir) {
+      for (const agent of loadAgents(projectDir, "project")) map.set(agent.name, agent);
+    }
+  }
+  return Array.from(map.values());
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function clipActivity(text: string, max = 40): string {
+  const clean = oneLine(text);
+  if (clean.length <= max) return clean;
+  return `${clean.slice(0, max - 3)}...`;
+}
+
+function formatElapsed(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+function describeToolCall(part: any): string {
+  const name = typeof part?.name === "string" ? part.name : "tool";
+  const args = part?.arguments && typeof part.arguments === "object" ? part.arguments : {};
+  const raw = args.command ?? args.file_path ?? args.path ?? args.pattern;
+  const target = typeof raw === "string" ? oneLine(raw) : "";
+  return target ? `→ ${name} ${target}` : `→ ${name}`;
+}
+
+const ANSI = {
+  reset: "\x1b[0m",
+  green: "\x1b[32m",
+  yellow: "\x1b[33m",
+  red: "\x1b[31m",
+} as const;
+
+function taskIcon(task: Task): string {
+  if (task.status === "completed") return `${ANSI.green}✓${ANSI.reset}`;
+  if (task.status === "running") return `${ANSI.yellow}○${ANSI.reset}`;
+  return `${ANSI.red}✗${ANSI.reset}`;
+}
+
+function renderTaskLine(task: Task): string {
+  const tokens = `${Math.floor((task.usage.totalTokens || 0) / 1000)}к`;
+  const windowSize = `${Math.floor((task.contextWindow || 200_000) / 1000)}к`;
+  const elapsed = formatElapsed((task.endedAt ?? Date.now()) - task.startedAt);
+  const cost = `$${task.usage.cost.total.toFixed(2)}`;
+  const activity = clipActivity(task.lastActivity ?? "");
+  return [taskIcon(task), `${tokens}/${windowSize}`, elapsed, cost, activity].filter(Boolean).join(" ");
+}
+
+function truncate(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}\n\n[truncated: ${text.length - max} chars omitted; use subagent action "result" for the full output]`;
+}
+
+function formatDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return `${m}m${s % 60}s`;
+}
+
+function getPiInvocation(args: string[]): { command: string; args: string[] } {
+  const currentScript = process.argv[1];
+  const isBunVirtualScript =
+    currentScript !== undefined &&
+    (currentScript.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(currentScript));
+  if (currentScript && !isBunVirtualScript && fs.existsSync(currentScript)) {
+    return { command: process.execPath, args: [currentScript, ...args] };
+  }
+  const execName = path.basename(process.execPath).toLowerCase();
+  if (!/^(node|bun)(\.exe)?$/.test(execName)) {
+    return { command: process.execPath, args };
+  }
+  return { command: "pi", args };
+}
+
+function addUsage(total: Usage, raw: any): void {
+  if (!raw) return;
+  total.input += Number(raw.input) || 0;
+  total.output += Number(raw.output) || 0;
+  total.cacheRead += Number(raw.cacheRead) || 0;
+  total.cacheWrite += Number(raw.cacheWrite) || 0;
+  total.totalTokens = Number(raw.totalTokens) || total.totalTokens;
+  const cost = raw.cost ?? {};
+  total.cost.input += Number(cost.input) || 0;
+  total.cost.output += Number(cost.output) || 0;
+  total.cost.cacheRead += Number(cost.cacheRead) || 0;
+  total.cost.cacheWrite += Number(cost.cacheWrite) || 0;
+  total.cost.total += Number(cost.total) || 0;
+}
+
+function describeAgentList(agents: AgentConfig[]): string {
+  return agents
+    .map((agent) => {
+      const description = oneLine(agent.description);
+      return `${agent.name} — ${description.length > 100 ? description.slice(0, 99) + "…" : description}`;
+    })
+    .join("; ");
+}
+
+function taskSummary(task: Task): string {
+  const elapsed = formatDuration((task.endedAt ?? Date.now()) - task.startedAt);
+  let line = `${task.id} ${task.agent} [${task.status}] ${elapsed}`;
+  if (task.model) line += ` ${task.model}`;
+  if (task.turns > 0) line += ` turns=${task.turns}`;
+  if (task.status === "running" && task.lastActivity) line += ` — ${task.lastActivity}`;
+  if (task.error && task.status !== "completed") line += ` — ${oneLine(task.error).slice(0, 160)}`;
+  return line;
+}
+
+function taskOutput(task: Task): string {
+  if (task.status === "running") {
+    return `${task.id} ${task.agent} is still running.${task.lastActivity ? ` Last: ${task.lastActivity}` : ""}`;
+  }
+  if (task.status === "aborted") return `${task.id} ${task.agent} was stopped.${task.output ? `\n\n${task.output}` : ""}`;
+  if (task.status === "failed") {
+    const detail = task.error || oneLine(task.stderr).slice(0, 800) || "(no output)";
+    const lastOutput = task.output && task.output !== detail ? `\n\nLast output:\n${task.output}` : "";
+    return `${task.id} ${task.agent} failed.\n\n${detail}${lastOutput}`;
+  }
+  return task.output || "(no output)";
+}
+
+function deliverResult(pi: ExtensionAPI, task: Task): void {
+  const header = `[background subagent ${task.id} (${task.agent}) ${task.status}]`;
+  let body = taskOutput(task);
+  if (task.status === "completed" && body.length > MAX_DELIVERED_CHARS) {
+    body = truncate(body, MAX_DELIVERED_CHARS);
+  }
+  pi.sendMessage(
+    {
+      customType: "subagent-result",
+      content: `${header}\n${body}`,
+      display: true,
+      details: { id: task.id, agent: task.agent, status: task.status },
+    },
+    { deliverAs: "followUp", triggerTurn: true },
+  );
+}
+
+export default function subagentsPlugin(pi: ExtensionAPI) {
+  const depth = Number(process.env[DEPTH_ENV] ?? 0) || 0;
+  if (depth >= MAX_DEPTH) return;
+
+  const tasks = new Map<string, Task>();
+  let nextId = 1;
+  let shuttingDown = false;
+  let registered = false;
+
+  function killProcess(task: Task): void {
+    const proc = task.proc;
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+    proc.kill("SIGTERM");
+    task.killTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    }, 5000);
+    task.killTimer.unref?.();
+  }
+
+  function stopTask(task: Task, notify: boolean): void {
+    task.notify = notify;
+    task.stopRequested = true;
+    if (task.status === "running") killProcess(task);
+  }
+
+  let activeCtx: ExtensionContext | undefined;
+  let widgetTimer: ReturnType<typeof setInterval> | undefined;
+  const WIDGET_KEY = "subagent-status";
+
+  function updateWidget(): void {
+    if (shuttingDown || !activeCtx?.hasUI) return;
+    if (tasks.size === 0) {
+      activeCtx.ui.setWidget(WIDGET_KEY, undefined);
+      return;
+    }
+    const all = Array.from(tasks.values());
+    const running = all.filter((task) => task.status === "running");
+    const finished = all
+      .filter((task) => task.status !== "running")
+      .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0));
+    const visible = [...running, ...finished]
+      .slice(0, 5)
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(renderTaskLine);
+    activeCtx.ui.setWidget(WIDGET_KEY, visible, { placement: "belowEditor" });
+  }
+
+  function stopWidgetTimerIfIdle(): void {
+    if (!widgetTimer) return;
+    const hasRunning = Array.from(tasks.values()).some((task) => task.status === "running");
+    if (hasRunning) return;
+    clearInterval(widgetTimer);
+    widgetTimer = undefined;
+  }
+
+  function ensureWidgetTimer(): void {
+    if (widgetTimer || shuttingDown || !activeCtx?.hasUI) return;
+    const hasRunning = Array.from(tasks.values()).some((task) => task.status === "running");
+    if (!hasRunning) return;
+    widgetTimer = setInterval(() => {
+      updateWidget();
+      stopWidgetTimerIfIdle();
+    }, 1000);
+    widgetTimer.unref?.();
+  }
+
+  function startTask(
+    task: Task,
+    agent: AgentConfig,
+    defaults: {
+      model?: string;
+      thinkingLevel?: string;
+      trusted: boolean;
+      cwd: string;
+      contextWindow: number;
+    },
+    parentSignal?: AbortSignal,
+  ): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const args: string[] = ["--mode", "json", "-p", "--no-session"];
+      const inheritsModel = !agent.model;
+      const model = agent.model ?? defaults.model;
+      if (model) args.push("--model", model);
+      if (inheritsModel && defaults.thinkingLevel) args.push("--thinking", defaults.thinkingLevel);
+      if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
+      args.push(defaults.trusted ? "--approve" : "--no-approve");
+
+      let tmpDir: string | undefined;
+      try {
+        if (agent.systemPrompt.trim()) {
+          tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-"));
+          const promptPath = path.join(tmpDir, "prompt.md");
+          fs.writeFileSync(promptPath, agent.systemPrompt, { encoding: "utf-8", mode: 0o600 });
+          args.push("--append-system-prompt", promptPath);
+        }
+      } catch (error) {
+        task.status = "failed";
+        task.endedAt = Date.now();
+        task.error = `Failed to prepare subagent prompt: ${error instanceof Error ? error.message : String(error)}`;
+        updateWidget();
+        stopWidgetTimerIfIdle();
+        resolve();
+        return;
+      }
+
+      args.push(`Task: ${task.task}`);
+
+      const cleanup = () => {
+        if (task.killTimer) clearTimeout(task.killTimer);
+        if (tmpDir) {
+          try {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        }
+      };
+      task.cleanup = cleanup;
+
+      const finish = (code: number | null, signal: NodeJS.Signals | null, spawnError?: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        task.endedAt = Date.now();
+        if (task.stopRequested) {
+          task.status = "aborted";
+        } else if (spawnError) {
+          task.status = "failed";
+          task.error = `Failed to spawn subagent: ${spawnError.message}`;
+        } else if (signal) {
+          task.status = "failed";
+          task.error ||= `Subagent terminated by signal ${signal}`;
+        } else if (code !== 0) {
+          task.status = "failed";
+          task.error ||= `Subagent exited with code ${code}`;
+        } else if (task.stopReason === "aborted") {
+          task.status = "aborted";
+        } else if (task.stopReason === "error") {
+          task.status = "failed";
+        } else {
+          task.status = "completed";
+        }
+
+        updateWidget();
+        stopWidgetTimerIfIdle();
+
+        if (!shuttingDown) {
+          if (task.provider && task.model) {
+            try {
+              pi.appendUsage({
+                kind: "subagent",
+                provider: task.provider,
+                model: task.model,
+                usage: task.usage,
+                note: task.agent,
+              });
+            } catch {
+              // Usage accounting is best-effort.
+            }
+          }
+          if (task.background && task.notify) {
+            try {
+              deliverResult(pi, task);
+            } catch {
+              // Session may be closing.
+            }
+          }
+        }
+        resolve();
+      };
+
+      it: {
+        let proc: ChildProcess;
+        try {
+          const invocation = getPiInvocation(args);
+          proc = spawn(invocation.command, invocation.args, {
+            cwd: defaults.cwd,
+            shell: false,
+            stdio: ["ignore", "pipe", "pipe"],
+            env: { ...process.env, [DEPTH_ENV]: String(depth + 1) },
+          });
+        } catch (error) {
+          finish(null, null, error instanceof Error ? error : new Error(String(error)));
+          break it;
+        }
+
+        task.proc = proc;
+        let buffer = "";
+        let exited = false;
+
+        const processLine = (line: string) => {
+          if (!line.trim()) return;
+          let event: any;
+          try {
+            event = JSON.parse(line);
+          } catch {
+            return;
+          }
+          if (event?.type !== "message_end") return;
+          const message = event.message;
+          if (!message || message.role !== "assistant") return;
+
+          task.turns++;
+          if (typeof message.provider === "string") task.provider = message.provider;
+          if (typeof message.model === "string") task.model = message.model;
+          if (typeof message.stopReason === "string") task.stopReason = message.stopReason;
+          if (typeof message.errorMessage === "string" && message.errorMessage.trim()) {
+            task.error = message.errorMessage;
+          }
+          addUsage(task.usage, message.usage);
+
+          if (Array.isArray(message.content)) {
+            let text = "";
+            let activity: string | undefined;
+            for (const part of message.content) {
+              if (part?.type === "text" && typeof part.text === "string") {
+                text += part.text;
+                if (part.text.trim()) activity = oneLine(part.text);
+              } else if (part?.type === "toolCall") {
+                activity = describeToolCall(part);
+              }
+            }
+            if (text.trim()) {
+              task.output = text.length > MAX_STORED_CHARS ? text.slice(0, MAX_STORED_CHARS) : text;
+            }
+            if (activity) task.lastActivity = clipActivity(activity);
+          }
+          updateWidget();
+        };
+
+        proc.stdout?.on("data", (data) => {
+          const lines = data.toString().split("\n");
+          lines[0] = buffer + lines[0];
+          buffer = lines.pop() || "";
+          for (const line of lines) processLine(line);
+        });
+        proc.stderr?.on("data", (data) => {
+          task.stderr += data.toString();
+          if (task.stderr.length > 20_000) task.stderr = task.stderr.slice(-20_000);
+        });
+        proc.on("exit", () => {
+          exited = true;
+        });
+        proc.on("close", (code, terminationSignal) => {
+          if (buffer.trim()) processLine(buffer);
+          finish(code, terminationSignal);
+        });
+        proc.on("error", (error) => {
+          if (!exited) finish(null, null, error);
+        });
+
+        if (parentSignal) {
+          if (parentSignal.aborted) stopTask(task, false);
+          else parentSignal.addEventListener("abort", () => stopTask(task, false), { once: true });
+        }
+      }
+    });
+  }
+
+  function pruneTasks(): void {
+    if (tasks.size <= MAX_TASKS) return;
+    for (const [id, task] of tasks) {
+      if (task.status === "running") continue;
+      tasks.delete(id);
+      if (tasks.size <= MAX_TASKS) break;
+    }
+  }
+
+  function registerTool(ctx: ExtensionContext): void {
+    const agents = discoverAgents(ctx.cwd, ctx.isProjectTrusted());
+    const agentList = describeAgentList(agents);
+
+    pi.registerTool({
+      name: "subagent",
+      label: "Subagent",
+      description: [
+        "Delegate work to a subagent with its own isolated context window.",
+        'action "run" starts a task in the background by default and its result is delivered automatically when it finishes.',
+        'Use "status" to list/show tasks, "result" to read a task output, "stop" to cancel a running task.',
+        `Available agents: ${agentList}.`,
+      ].join(" "),
+      promptSnippet: "Delegate self-contained work to a background subagent with its own context",
+      promptGuidelines: [
+        "Use subagent with action run for self-contained exploration, research, or implementation that should stay out of the main context; do not poll running subagents, continue useful work until the completion message arrives.",
+      ],
+      parameters: Type.Object({
+        action: Type.Optional(
+          Type.Union([Type.Literal("run"), Type.Literal("status"), Type.Literal("result"), Type.Literal("stop")], {
+            description: 'Action to perform. Default: "run".',
+          }),
+        ),
+        agent: Type.Optional(
+          Type.String({ description: 'Agent name for action "run". Default: "general".' }),
+        ),
+        task: Type.Optional(Type.String({ description: 'Task description for action "run".' })),
+        id: Type.Optional(Type.String({ description: 'Task id for "status", "result", or "stop".' })),
+        background: Type.Optional(
+          Type.Boolean({ description: 'For "run": run in background (default true). Set false to wait for the result.' }),
+        ),
+      }),
+
+      async execute(_toolCallId, params, signal, _onUpdate, toolCtx) {
+        const action = params.action ?? "run";
+
+        if (action === "status") {
+          if (params.id) {
+            const task = tasks.get(params.id);
+            if (!task) {
+              return { content: [{ type: "text", text: `Unknown task id: ${params.id}` }], details: {} };
+            }
+            return { content: [{ type: "text", text: taskSummary(task) }], details: {} };
+          }
+          if (tasks.size === 0) {
+            return { content: [{ type: "text", text: "No subagent tasks." }], details: {} };
+          }
+          const list = Array.from(tasks.values())
+            .slice(-20)
+            .map(taskSummary)
+            .join("\n");
+          return { content: [{ type: "text", text: list }], details: {} };
+        }
+
+        if (action === "result") {
+          if (!params.id) {
+            return { content: [{ type: "text", text: 'Missing "id" for action "result".' }], details: {} };
+          }
+          const task = tasks.get(params.id);
+          if (!task) {
+            return { content: [{ type: "text", text: `Unknown task id: ${params.id}` }], details: {} };
+          }
+          return {
+            content: [{ type: "text", text: truncate(taskOutput(task), MAX_RESULT_CHARS) }],
+            details: {},
+          };
+        }
+
+        if (action === "stop") {
+          if (!params.id) {
+            return { content: [{ type: "text", text: 'Missing "id" for action "stop".' }], details: {} };
+          }
+          const task = tasks.get(params.id);
+          if (!task) {
+            return { content: [{ type: "text", text: `Unknown task id: ${params.id}` }], details: {} };
+          }
+          if (task.status === "running") {
+            stopTask(task, false);
+            return { content: [{ type: "text", text: `Stopping ${task.id} (${task.agent}).` }], details: {} };
+          }
+          return { content: [{ type: "text", text: `Task ${task.id} is already ${task.status}.` }], details: {} };
+        }
+
+        const taskText = params.task?.trim();
+        if (!taskText) {
+          return { content: [{ type: "text", text: 'Missing "task" for action "run".' }], details: {} };
+        }
+
+        const running = Array.from(tasks.values()).filter((task) => task.status === "running").length;
+        if (running >= MAX_RUNNING) {
+          return {
+            content: [{ type: "text", text: `Too many running subagents (${running}). Wait for one to finish or stop one.` }],
+            details: {},
+          };
+        }
+
+        const available = discoverAgents(toolCtx.cwd, toolCtx.isProjectTrusted());
+        const agentName = params.agent?.trim() || "general";
+        const agent = available.find((candidate) => candidate.name === agentName);
+        if (!agent) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Unknown agent: "${agentName}". Available: ${available.map((a) => a.name).join(", ")}.`,
+              },
+            ],
+            details: {},
+          };
+        }
+
+        const id = `sa-${nextId++}`;
+        const background = params.background !== false;
+
+        const modelRef = agent.model ?? (toolCtx.model ? `${toolCtx.model.provider}/${toolCtx.model.id}` : undefined);
+        let modelProvider: string | undefined;
+        let modelId: string | undefined;
+        if (modelRef) {
+          const slash = modelRef.indexOf("/");
+          if (slash > 0) {
+            modelProvider = modelRef.slice(0, slash);
+            modelId = modelRef.slice(slash + 1);
+          } else {
+            modelProvider = toolCtx.model?.provider;
+            modelId = modelRef;
+          }
+        }
+        let contextWindow =
+          (modelProvider && modelId ? toolCtx.modelRegistry?.find(modelProvider, modelId)?.contextWindow : undefined) ??
+          toolCtx.model?.contextWindow ??
+          200_000;
+
+        const task: Task = {
+          id,
+          agent: agent.name,
+          task: taskText,
+          status: "running",
+          background,
+          notify: background,
+          startedAt: Date.now(),
+          output: "",
+          stderr: "",
+          lastActivity: clipActivity(taskText),
+          turns: 0,
+          model: modelId,
+          provider: modelProvider,
+          contextWindow,
+          usage: zeroUsage(),
+        };
+        tasks.set(id, task);
+        pruneTasks();
+        updateWidget();
+        ensureWidgetTimer();
+
+        const defaults = {
+          model: toolCtx.model ? `${toolCtx.model.provider}/${toolCtx.model.id}` : undefined,
+          thinkingLevel: toolCtx.thinkingLevel,
+          trusted: toolCtx.isProjectTrusted(),
+          cwd: toolCtx.cwd,
+          contextWindow,
+        };
+
+        if (background) {
+          void startTask(task, agent, defaults);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Started background subagent ${id} (${agent.name}). Its result will be delivered automatically when it finishes.`,
+              },
+            ],
+            details: { id, agent: agent.name },
+          };
+        }
+
+        await startTask(task, agent, defaults, signal);
+        return {
+          content: [{ type: "text", text: truncate(taskOutput(task), MAX_RESULT_CHARS) }],
+          details: { id, agent: agent.name, status: task.status },
+        };
+      },
+    });
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    shuttingDown = false;
+    activeCtx = ctx;
+    if (!registered) {
+      registered = true;
+      registerTool(ctx);
+    }
+    updateWidget();
+  });
+
+  pi.on("session_shutdown", async () => {
+    shuttingDown = true;
+    if (widgetTimer) {
+      clearInterval(widgetTimer);
+      widgetTimer = undefined;
+    }
+    if (activeCtx?.hasUI) activeCtx.ui.setWidget(WIDGET_KEY, undefined);
+    activeCtx = undefined;
+    for (const task of tasks.values()) {
+      if (task.status === "running") stopTask(task, false);
+    }
+  });
+}
