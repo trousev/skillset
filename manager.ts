@@ -22,6 +22,7 @@ import {
 import { createStatusline } from "./pi/statusline.ts";
 import btwPlugin from "./plugins/btw/pi.ts";
 import chromeDevtoolsPlugin from "./plugins/chrome-devtools/pi.ts";
+import deepinfraPlugin from "./plugins/deepinfra/pi.ts";
 import productPlanningPlugin from "./plugins/product-planning/pi.ts";
 import stackPlugin from "./plugins/stack/pi.ts";
 import subagentsPlugin from "./plugins/subagents/pi.ts";
@@ -34,6 +35,7 @@ const USAGE =
 const PLUGIN_ACTIVATORS: Record<string, (pi: ExtensionAPI) => void> = {
   btw: btwPlugin,
   "chrome-devtools": chromeDevtoolsPlugin,
+  deepinfra: deepinfraPlugin,
   "product-planning": productPlanningPlugin,
   stack: stackPlugin,
   subagents: subagentsPlugin,

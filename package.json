@@ -12,7 +12,7 @@
     "@earendil-works/pi-tui": "*"
   },
   "scripts": {
-    "test": "node --test pi/*.test.ts plugins/subagents/*.test.ts"
+    "test": "node --test pi/*.test.ts plugins/subagents/*.test.ts plugins/deepinfra/*.test.ts"
   },
   "pi": {
     "extensions": ["./manager.ts"]

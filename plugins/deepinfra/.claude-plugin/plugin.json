@@ -1,0 +1,10 @@
+{
+  "name": "deepinfra",
+  "version": "1.0.0",
+  "description": "DeepInfra model provider for Pi — registers a curated fallback catalog of popular chat models and refreshes it from DeepInfra's public model catalog, with context, pricing, vision, and reasoning metadata.",
+  "author": {
+    "name": "trousev"
+  },
+  "license": "MIT",
+  "keywords": ["deepinfra", "provider", "models", "pi", "llm"]
+}

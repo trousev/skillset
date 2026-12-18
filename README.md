@@ -39,6 +39,7 @@ Enabled plugins, statusline state, and plugin configuration are stored in `<agen
 | [product-planning](plugins/product-planning/) | Interactive 4-step feature planning interview that produces comprehensive specs |
 | [btw](plugins/btw/) | Side questions beside the conversation — separate model instance, no tools, no main-context pollution (Pi) |
 | [subagents](plugins/subagents/) | Background subagents with isolated contexts that report results back automatically (Pi) |
+| [deepinfra](plugins/deepinfra/) | DeepInfra model provider for Pi with a curated fallback catalog and dynamic model refresh (Pi) |
 
 ## For Contributors
 
