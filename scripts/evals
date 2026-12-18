@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Run evals for one or more plugins.
+#
+# Usage:
+#   ./scripts/evals subagents
+#   ./scripts/evals --all
+#   ./scripts/evals --dry-run subagents product-planning
+#   ./scripts/evals --all --engine pi --dry-run
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/evals [options] <plugin> [<plugin>...]
+       ./scripts/evals --all [options]
+
+Runs evals/<plugin>/scenarios.md through evals/runner/judge.py for each plugin.
+
+Options:
+  --all             Run evals for every plugin that has evals/<plugin>/scenarios.md
+  -h, --help        Show this help
+  Any other flags are passed through to judge.py, e.g.:
+    --dry-run
+    --engine auto|claude|pi
+
+Environment:
+  DEEPSEEK_API_KEY  Required for non-dry-run. If unset and ~/.secrets exists,
+                    it is sourced automatically.
+EOF
+}
+
+if [[ ! -f "$HOME/.secrets" || -z "${DEEPSEEK_API_KEY:-}" ]]; then
+  if [[ -f "$HOME/.secrets" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$HOME/.secrets"
+    set +a
+  fi
+fi
+
+all=0
+plugins=()
+passthrough=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --all) all=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --dry-run) passthrough+=("$1"); shift ;;
+    --engine)
+      if [[ $# -lt 2 ]]; then echo "ERROR: --engine requires a value" >&2; exit 2; fi
+      passthrough+=("$1" "$2"); shift 2 ;;
+    --scenario|--skill)
+      echo "ERROR: $1 is managed by scripts/evals; pass a plugin name instead" >&2; exit 2 ;;
+    -*) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *) plugins+=("$1"); shift ;;
+  esac
+done
+
+if [[ "$all" -eq 1 ]]; then
+  plugins=()
+  for scenario in evals/*/scenarios.md; do
+    [[ -e "$scenario" ]] || continue
+    name="$(basename "$(dirname "$scenario")")"
+    [[ "$name" == "runner" ]] && continue
+    plugins+=("$name")
+  done
+fi
+
+if [[ ${#plugins[@]} -eq 0 ]]; then
+  echo "No plugins specified. Available eval suites:" >&2
+  for scenario in evals/*/scenarios.md; do
+    [[ -e "$scenario" ]] || continue
+    name="$(basename "$(dirname "$scenario")")"
+    [[ "$name" == "runner" ]] && continue
+    echo "  - $name" >&2
+  done
+  echo >&2
+  usage >&2
+  exit 2
+fi
+
+status=0
+for plugin in "${plugins[@]}"; do
+  scenario="evals/$plugin/scenarios.md"
+  if [[ ! -f "$scenario" ]]; then
+    echo "ERROR: no scenarios file for '$plugin': $scenario" >&2
+    status=2
+    continue
+  fi
+  echo "════════════════════════════════════════════════════════════"
+  echo " Plugin: $plugin"
+  echo "════════════════════════════════════════════════════════════"
+  if ! python3 evals/runner/judge.py \
+      --scenario "$scenario" \
+      --skill "$plugin" \
+      "${passthrough[@]}"; then
+    status=1
+  fi
+done
+
+exit "$status"
