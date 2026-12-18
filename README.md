@@ -1,6 +1,6 @@
 # Skillset Marketplace
 
-A curated marketplace of Claude Code plugins and skills.
+A curated marketplace of Claude Code plugins and skills, also available as a Pi package.
 
 ## Quick Install
 
@@ -11,6 +11,25 @@ claude marketplace add trousev/skillset
 # Install a plugin
 claude plugins install product-planning
 ```
+
+## Pi
+
+This repository is also a Pi package (`pi-package`). Install it with:
+
+```bash
+pi install git:github.com/trousev/skillset
+```
+
+Plugins are opt-in: a fresh install enables nothing. Manage them from inside Pi with `/skillset`:
+
+- `/skillset` or `/skillset config` — interactive menu: `Space` toggles plugins, `Enter`/`Esc` closes
+- `/skillset list` — list plugins with their on/off state
+- `/skillset enable [plugin...]` — enable plugins (interactive selector without arguments)
+- `/skillset disable [plugin...]` — disable plugins (interactive selector without arguments)
+- `/skillset update` — update the skillset package and reload
+- `/skillset config <plugin>` — configure plugin-specific settings (`chrome-devtools`)
+
+Enabled plugins and plugin configuration are stored in `<agent-dir>/skillset.json`, so they survive updates.
 
 ## Available Plugins
 
