@@ -42,6 +42,13 @@
       "tags": ["btw", "side-question", "aside", "pi", "context", "productivity"]
     },
     {
+      "name": "deepinfra",
+      "source": "./plugins/deepinfra",
+      "description": "DeepInfra model provider for Pi — discovers models dynamically from DeepInfra's public model catalog with context, pricing, vision, and reasoning metadata, caching the last live catalog for offline use.",
+      "version": "1.0.0",
+      "tags": ["deepinfra", "provider", "models", "pi", "llm"]
+    },
+    {
       "name": "chrome-devtools",
       "source": "./plugins/chrome-devtools",
       "description": "Chrome DevTools MCP wired to a local browser — chromium by default, chrome as fallback. Resolves the browser path and a confinement-safe persistent profile automatically, so the AI can navigate, screenshot, run JavaScript, and read console and network data instead of guessing.",

@@ -19,9 +19,11 @@ import {
   setStatuslineEnabled,
   writePluginConfig,
 } from "./pi/config.ts";
+import { activatePlugins } from "./pi/plugin-activation.ts";
 import { createStatusline } from "./pi/statusline.ts";
 import btwPlugin from "./plugins/btw/pi.ts";
 import chromeDevtoolsPlugin from "./plugins/chrome-devtools/pi.ts";
+import deepinfraPlugin from "./plugins/deepinfra/pi.ts";
 import productPlanningPlugin from "./plugins/product-planning/pi.ts";
 import stackPlugin from "./plugins/stack/pi.ts";
 import subagentsPlugin from "./plugins/subagents/pi.ts";
@@ -31,9 +33,10 @@ const PLUGINS_DIR = join(PACKAGE_ROOT, "plugins");
 const USAGE =
   "Usage: /skillset [list | update | enable [plugin...] | disable [plugin...] | config [plugin] | statusline [on|off]]";
 
-const PLUGIN_ACTIVATORS: Record<string, (pi: ExtensionAPI) => void> = {
+const PLUGIN_ACTIVATORS: Record<string, (pi: ExtensionAPI) => void | Promise<void>> = {
   btw: btwPlugin,
   "chrome-devtools": chromeDevtoolsPlugin,
+  deepinfra: deepinfraPlugin,
   "product-planning": productPlanningPlugin,
   stack: stackPlugin,
   subagents: subagentsPlugin,
@@ -334,11 +337,18 @@ async function updatePackage(pi: ExtensionAPI, ctx: ExtensionCommandContext): Pr
   await ctx.reload();
 }
 
-export default function skillsetManager(pi: ExtensionAPI) {
-  for (const plugin of discoverPlugins()) {
-    if (!isPluginEnabled(plugin.name)) continue;
-    PLUGIN_ACTIVATORS[plugin.name]?.(pi);
-  }
+export default async function skillsetManager(pi: ExtensionAPI) {
+  const activations = discoverPlugins()
+    .filter((plugin) => isPluginEnabled(plugin.name))
+    .flatMap((plugin) => {
+      const activate = PLUGIN_ACTIVATORS[plugin.name];
+      return activate ? [{ name: plugin.name, activate: () => activate(pi) }] : [];
+    });
+
+  // Start every enabled plugin before registering manager handlers. Sync/light
+  // plugins finish inline, async ones run in parallel, and failures are isolated
+  // and reported instead of rejecting the whole extension.
+  const activation = activatePlugins(activations);
 
   const statusline = createStatusline(pi);
   pi.on("session_start", async (_event, ctx) => {
@@ -445,4 +455,8 @@ export default function skillsetManager(pi: ExtensionAPI) {
       }
     },
   });
+
+  // Pi commits extension registrations only after the factory resolves, so wait
+  // for async activators (for example provider discovery) before returning.
+  await activation;
 }
