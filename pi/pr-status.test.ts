@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   computePrColor,
   extractPrRefs,
+  ANSI_STRIKETHROUGH,
   hyperlink,
   parsePrLinks,
   PR_COLOR_ANSI,
@@ -162,8 +163,23 @@ test("computePrColor maps checks, conflicts, reviews and approvals", () => {
     "lightGreen",
   );
 
-  // Closed/merged/draft/BLOCKED/UNSTABLE states never render as green.
-  assert.equal(computePrColor(status({ state: "MERGED", reviewDecision: "APPROVED" })), "yellow");
+  // Merged is purple with highest priority, regardless of checks/conflicts/draft/reviews.
+  assert.equal(computePrColor(status({ state: "MERGED" })), "purple");
+  assert.equal(computePrColor(status({ state: "MERGED", reviewDecision: "APPROVED" })), "purple");
+  assert.equal(
+    computePrColor(
+      status({
+        state: "MERGED",
+        mergeable: "CONFLICTING",
+        mergeStateStatus: "DIRTY",
+        isDraft: true,
+        reviewDecision: "CHANGES_REQUESTED",
+        statusCheckRollup: [{ __typename: "CheckRun", status: "COMPLETED", conclusion: "FAILURE" }],
+      }),
+    ),
+    "purple",
+  );
+  // Closed/draft/BLOCKED/UNSTABLE states never render as green.
   assert.equal(computePrColor(status({ state: "CLOSED" })), "red");
   assert.equal(computePrColor(status({ isDraft: true, reviewDecision: "APPROVED" })), "yellow");
   assert.equal(computePrColor(status({ mergeStateStatus: "BLOCKED" })), "red");
@@ -208,10 +224,21 @@ test("pr labels, hyperlinks and widget rendering use the shared color palette", 
     "\x1b]8;;https://github.com/acme/skillset/pull/123\x1b\\s#123\x1b]8;;\x1b\\",
   );
   const widget = renderPrWidget(refs, (ref) => (ref.number === 123 ? "red" : "darkGreen"));
+  assert.equal(PR_COLOR_ANSI.purple, "\x1b[35m");
+  assert.equal(ANSI_STRIKETHROUGH, "\x1b[9m");
   assert.ok(widget.includes(`${PR_COLOR_ANSI.red}\x1b]8;;https://github.com/acme/skillset/pull/123`));
   assert.ok(widget.includes(`${PR_COLOR_ANSI.darkGreen}\x1b]8;;https://github.com/acme/chrome-devtools/pull/31`));
   assert.ok(widget.includes("s#123\x1b]8;;\x1b\\\x1b[0m"));
   assert.ok(widget.includes("\x1b[0m \x1b[32m"));
+  assert.ok(!widget.includes(ANSI_STRIKETHROUGH));
+
+  const mergedWidget = renderPrWidget(refs, (ref) => (ref.number === 123 ? "purple" : "darkGreen"));
+  assert.ok(
+    mergedWidget.includes(
+      `${PR_COLOR_ANSI.purple}${ANSI_STRIKETHROUGH}\x1b]8;;https://github.com/acme/skillset/pull/123\x1b\\s#123\x1b]8;;\x1b\\\x1b[0m`,
+    ),
+  );
+  assert.ok(!mergedWidget.includes(`${ANSI_STRIKETHROUGH}\x1b[32m`));
 });
 
 test("selectDuePrRefs polls each PR no more than once per interval and skips in-flight", () => {

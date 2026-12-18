@@ -9,16 +9,18 @@ export interface PrRef {
   key: string;
 }
 
-export type PrColor = "red" | "yellow" | "lightGreen" | "darkGreen" | "blue";
+export type PrColor = "red" | "yellow" | "purple" | "lightGreen" | "darkGreen" | "blue";
 
 export const PR_COLOR_ANSI: Record<PrColor, string> = {
   red: "\x1b[31m",
   yellow: "\x1b[33m",
+  purple: "\x1b[35m",
   blue: "\x1b[34m",
   lightGreen: "\x1b[92m",
   darkGreen: "\x1b[32m",
 };
 
+export const ANSI_STRIKETHROUGH = "\x1b[9m";
 export const ANSI_RESET = "\x1b[0m";
 
 export interface PrReviewAuthor {
@@ -251,13 +253,15 @@ function hasHumanApproval(data: PrStatusData, reviews: PrReview[]): boolean {
 
 /**
  * Compute PR color from `gh pr view` JSON.
- * Priority: failing checks / conflict / request changes -> red,
+ * Priority: merged -> purple, failing checks / conflict / request changes -> red,
  * in-progress checks -> yellow, all checks green -> light green,
  * all green + human approval -> dark green, otherwise blue.
  */
 export function computePrColor(data: PrStatusData): PrColor {
-  const checks = (data.statusCheckRollup ?? []).map(classifyCheck);
   const state = (data.state ?? "").toUpperCase();
+  if (state === "MERGED") return "purple";
+
+  const checks = (data.statusCheckRollup ?? []).map(classifyCheck);
   const mergeable = (data.mergeable ?? "").toUpperCase();
   const mergeState = (data.mergeStateStatus ?? "").toUpperCase();
   const conflict = mergeable === "CONFLICTING" || mergeState === "DIRTY";
@@ -274,7 +278,7 @@ export function computePrColor(data: PrStatusData): PrColor {
     return "red";
   }
   if (checks.some((check) => check === "pending")) return "yellow";
-  if (data.isDraft || mergeState === "UNSTABLE" || state === "MERGED") return "yellow";
+  if (data.isDraft || mergeState === "UNSTABLE") return "yellow";
 
   const allSuccess = checks.length > 0 && checks.every((check) => check === "success");
   if (allSuccess) {
@@ -321,8 +325,10 @@ export function hyperlink(url: string, text: string): string {
 export function renderPrWidget(refs: readonly PrRef[], colorOf: (ref: PrRef) => PrColor): string {
   return refs
     .map((ref) => {
-      const color = PR_COLOR_ANSI[colorOf(ref)];
-      return `${color}${hyperlink(ref.url, prLabel(ref))}${ANSI_RESET}`;
+      const prColor = colorOf(ref);
+      const color = PR_COLOR_ANSI[prColor];
+      const strike = prColor === "purple" ? ANSI_STRIKETHROUGH : "";
+      return `${color}${strike}${hyperlink(ref.url, prLabel(ref))}${ANSI_RESET}`;
     })
     .join(" ");
 }
