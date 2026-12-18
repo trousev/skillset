@@ -11,6 +11,15 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+  HerdrStatusController,
+  countRunningTasksForGeneration,
+  hasRunningTasksForGeneration,
+  isHerdrStatusEnabled,
+  registerHerdrStatusEvents,
+  type HerdrStatusOptions,
+  type HerdrWiringApi,
+} from "./herdr-status.ts";
 
 const pluginRoot = path.dirname(fileURLToPath(import.meta.url));
 const DEPTH_ENV = "SKILLSET_SUBAGENT_DEPTH";
@@ -46,12 +55,12 @@ interface Usage {
 
 interface Task {
   id: string;
+  generation: number;
   agent: string;
   task: string;
   status: TaskStatus;
   background: boolean;
   notify: boolean;
-  sessionGeneration: number;
   startedAt: number;
   endedAt?: number;
   output: string;
@@ -293,32 +302,60 @@ function taskOutput(task: Task): string {
   return task.output || "(no output)";
 }
 
-function deliverResult(pi: ExtensionAPI, task: Task): void {
+function deliverResult(pi: ExtensionAPI, task: Task): boolean {
   const header = `[background subagent ${task.id} (${task.agent}) ${task.status}]`;
   let body = taskOutput(task);
   if (task.status === "completed" && body.length > MAX_DELIVERED_CHARS) {
     body = truncate(body, MAX_DELIVERED_CHARS);
   }
-  pi.sendMessage(
-    {
-      customType: "subagent-result",
-      content: `${header}\n${body}`,
-      display: true,
-      details: { id: task.id, agent: task.agent, status: task.status },
-    },
-    { deliverAs: "followUp", triggerTurn: true },
-  );
+  try {
+    // Pi's sendMessage returns void; synchronous failures throw, while async failures are
+    // reported through the extension error channel. A successful call queues a follow-up run.
+    pi.sendMessage(
+      {
+        customType: "subagent-result",
+        content: `${header}\n${body}`,
+        display: true,
+        details: { id: task.id, agent: task.agent, status: task.status },
+      },
+      { deliverAs: "followUp", triggerTurn: true },
+    );
+    return true;
+  } catch {
+    // Session may be closing or the extension context may be stale.
+    return false;
+  }
 }
 
-export default function subagentsPlugin(pi: ExtensionAPI) {
+export interface SubagentsPluginDeps {
+  spawn?: typeof spawn;
+  mkdtempSync?: typeof fs.mkdtempSync;
+  writeFileSync?: typeof fs.writeFileSync;
+  rmSync?: typeof fs.rmSync;
+  herdrStatusOptions?: Partial<HerdrStatusOptions>;
+}
+
+export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginDeps = {}) {
   const depth = Number(process.env[DEPTH_ENV] ?? 0) || 0;
   if (depth >= MAX_DEPTH) return;
 
+  const spawnProcess = deps.spawn ?? spawn;
+  const mkdtempSync = deps.mkdtempSync ?? fs.mkdtempSync;
+  const writeFileSync = deps.writeFileSync ?? fs.writeFileSync;
+  const rmSync = deps.rmSync ?? fs.rmSync;
+
   const tasks = new Map<string, Task>();
   let nextId = 1;
+  let sessionGeneration = 0;
   let shuttingDown = false;
   let registered = false;
-  let sessionGeneration = 0;
+  const herdrStatus = new HerdrStatusController({
+    ...deps.herdrStatusOptions,
+    hasRunningTasks: () => hasRunningTasksForGeneration(tasks.values(), sessionGeneration),
+    // Nested subagent processes must not overwrite the main agent's herdr status.
+    enabled: () => depth === 0 && isHerdrStatusEnabled(),
+  });
+  registerHerdrStatusEvents(pi as unknown as HerdrWiringApi, herdrStatus);
 
   function killProcess(task: Task): void {
     const proc = task.proc;
@@ -347,18 +384,20 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
   function hasVisibleTasks(): boolean {
     const now = Date.now();
     return Array.from(tasks.values()).some(
-      (task) => task.status === "running" || isFinishedVisible(task, now),
+      (task) =>
+        task.generation === sessionGeneration &&
+        (task.status === "running" || isFinishedVisible(task, now)),
     );
   }
 
   function updateWidget(): void {
     if (shuttingDown || !activeCtx?.hasUI) return;
-    if (tasks.size === 0) {
+    const now = Date.now();
+    const all = Array.from(tasks.values()).filter((task) => task.generation === sessionGeneration);
+    if (all.length === 0) {
       activeCtx.ui.setWidget(WIDGET_KEY, undefined);
       return;
     }
-    const now = Date.now();
-    const all = Array.from(tasks.values());
     const running = all.filter((task) => task.status === "running");
     const finished = all
       .filter((task) => isFinishedVisible(task, now))
@@ -391,11 +430,11 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
   }
 
   function scheduleFinishedExpiry(task: Task): void {
-    if (shuttingDown || task.sessionGeneration !== sessionGeneration) return;
+    if (shuttingDown || task.generation !== sessionGeneration) return;
     if (task.expiryTimer) clearTimeout(task.expiryTimer);
     task.expiryTimer = setTimeout(() => {
       task.expiryTimer = undefined;
-      if (shuttingDown || task.sessionGeneration !== sessionGeneration) return;
+      if (shuttingDown || task.generation !== sessionGeneration) return;
       updateWidget();
       stopWidgetTimerIfIdle();
     }, FINISHED_VISIBLE_MS);
@@ -425,32 +464,12 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
       args.push(defaults.trusted ? "--approve" : "--no-approve");
 
       let tmpDir: string | undefined;
-      try {
-        if (agent.systemPrompt.trim()) {
-          tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-"));
-          const promptPath = path.join(tmpDir, "prompt.md");
-          fs.writeFileSync(promptPath, agent.systemPrompt, { encoding: "utf-8", mode: 0o600 });
-          args.push("--append-system-prompt", promptPath);
-        }
-      } catch (error) {
-        task.status = "failed";
-        task.endedAt = Date.now();
-        task.error = `Failed to prepare subagent prompt: ${error instanceof Error ? error.message : String(error)}`;
-        scheduleFinishedExpiry(task);
-        updateWidget();
-        ensureWidgetTimer();
-        stopWidgetTimerIfIdle();
-        resolve();
-        return;
-      }
-
-      args.push(`Task: ${task.task}`);
 
       const cleanup = () => {
         if (task.killTimer) clearTimeout(task.killTimer);
         if (tmpDir) {
           try {
-            fs.rmSync(tmpDir, { recursive: true, force: true });
+            rmSync(tmpDir, { recursive: true, force: true });
           } catch {
             // ignore
           }
@@ -458,12 +477,20 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
       };
       task.cleanup = cleanup;
 
-      const finish = (code: number | null, signal: NodeJS.Signals | null, spawnError?: Error) => {
+      const finish = (
+        code: number | null,
+        signal: NodeJS.Signals | null,
+        spawnError?: Error,
+        prepError?: string,
+      ) => {
         if (settled) return;
         settled = true;
         cleanup();
         task.endedAt = Date.now();
-        if (task.stopRequested) {
+        if (prepError !== undefined) {
+          task.status = "failed";
+          task.error = prepError;
+        } else if (task.stopRequested) {
           task.status = "aborted";
         } else if (spawnError) {
           task.status = "failed";
@@ -482,12 +509,14 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
           task.status = "completed";
         }
 
-        scheduleFinishedExpiry(task);
-        updateWidget();
-        ensureWidgetTimer();
-        stopWidgetTimerIfIdle();
+        // Stale tasks from a previous session still clean up and close their process, but must
+        // not report status, usage, or deliver results into the new session.
+        if (task.generation === sessionGeneration && !shuttingDown) {
+          scheduleFinishedExpiry(task);
+          updateWidget();
+          ensureWidgetTimer();
+          stopWidgetTimerIfIdle();
 
-        if (!shuttingDown) {
           if (task.provider && task.model) {
             try {
               pi.appendUsage({
@@ -501,22 +530,40 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
               // Usage accounting is best-effort.
             }
           }
+
+          let followUpRequested = false;
           if (task.background && task.notify) {
-            try {
-              deliverResult(pi, task);
-            } catch {
-              // Session may be closing.
-            }
+            followUpRequested = deliverResult(pi, task);
           }
+          herdrStatus.onTasksChanged({ followUpRequested });
         }
         resolve();
       };
+
+      try {
+        if (agent.systemPrompt.trim()) {
+          tmpDir = mkdtempSync(path.join(os.tmpdir(), "pi-subagent-"));
+          const promptPath = path.join(tmpDir, "prompt.md");
+          writeFileSync(promptPath, agent.systemPrompt, { encoding: "utf-8", mode: 0o600 });
+          args.push("--append-system-prompt", promptPath);
+        }
+      } catch (error) {
+        finish(
+          null,
+          null,
+          undefined,
+          `Failed to prepare subagent prompt: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return;
+      }
+
+      args.push(`Task: ${task.task}`);
 
       it: {
         let proc: ChildProcess;
         try {
           const invocation = getPiInvocation(args);
-          proc = spawn(invocation.command, invocation.args, {
+          proc = spawnProcess(invocation.command, invocation.args, {
             cwd: defaults.cwd,
             shell: false,
             stdio: ["ignore", "pipe", "pipe"],
@@ -699,7 +746,7 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
           return { content: [{ type: "text", text: 'Missing "task" for action "run".' }], details: {} };
         }
 
-        const running = Array.from(tasks.values()).filter((task) => task.status === "running").length;
+        const running = countRunningTasksForGeneration(tasks.values(), sessionGeneration);
         if (running >= MAX_RUNNING) {
           return {
             content: [{ type: "text", text: `Too many running subagents (${running}). Wait for one to finish or stop one.` }],
@@ -745,12 +792,12 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
 
         const task: Task = {
           id,
+          generation: sessionGeneration,
           agent: agent.name,
           task: taskText,
           status: "running",
           background,
           notify: background,
-          sessionGeneration,
           startedAt: Date.now(),
           output: "",
           stderr: "",
@@ -765,6 +812,7 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
         pruneTasks();
         updateWidget();
         ensureWidgetTimer();
+        herdrStatus.onTasksChanged();
 
         const defaults = {
           model: toolCtx.model ? `${toolCtx.model.provider}/${toolCtx.model.id}` : undefined,
@@ -799,6 +847,19 @@ export default function subagentsPlugin(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     sessionGeneration++;
     shuttingDown = false;
+    // Kill any children left over from a previous session and start with a fresh task list.
+    for (const task of tasks.values()) {
+      if (task.expiryTimer) {
+        clearTimeout(task.expiryTimer);
+        task.expiryTimer = undefined;
+      }
+      if (task.status === "running") stopTask(task, false);
+    }
+    tasks.clear();
+    if (widgetTimer) {
+      clearInterval(widgetTimer);
+      widgetTimer = undefined;
+    }
     activeCtx = ctx;
     if (!registered) {
       registered = true;
