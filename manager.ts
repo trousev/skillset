@@ -20,6 +20,7 @@ import {
   writePluginConfig,
 } from "./pi/config.ts";
 import { createStatusline } from "./pi/statusline.ts";
+import btwPlugin from "./plugins/btw/pi.ts";
 import chromeDevtoolsPlugin from "./plugins/chrome-devtools/pi.ts";
 import productPlanningPlugin from "./plugins/product-planning/pi.ts";
 import stackPlugin from "./plugins/stack/pi.ts";
@@ -31,6 +32,7 @@ const USAGE =
   "Usage: /skillset [list | update | enable [plugin...] | disable [plugin...] | config [plugin] | statusline [on|off]]";
 
 const PLUGIN_ACTIVATORS: Record<string, (pi: ExtensionAPI) => void> = {
+  btw: btwPlugin,
   "chrome-devtools": chromeDevtoolsPlugin,
   "product-planning": productPlanningPlugin,
   stack: stackPlugin,
@@ -208,7 +210,7 @@ async function openPluginMenu(ctx: ExtensionCommandContext, statusline: ReturnTy
         const current = items[selected];
         const description =
           current?.kind === "statusline"
-            ? "Claude-style statusline: PR/branch@repo ⋅ model@window ⋅ context ⋅ elapsed ⋅ spend ⋅ cache hit rate"
+            ? "Claude-style statusline: PR/branch@repo ⋅ mentioned PRs ⋅ model@window ⋅ context ⋅ elapsed ⋅ spend ⋅ cache hit rate"
             : current?.plugin.description;
         if (description) {
           lines.push("");
@@ -350,6 +352,24 @@ export default function skillsetManager(pi: ExtensionAPI) {
   });
   pi.on("turn_end", async (_event, ctx) => {
     if (isStatuslineEnabled()) statusline.refresh(ctx);
+  });
+  pi.on("input", async (event) => {
+    if (isStatuslineEnabled()) statusline.observe(event.text);
+  });
+  pi.on("message_end", async (event) => {
+    if (isStatuslineEnabled()) statusline.observe(event.message);
+  });
+  pi.on("tool_result", async (event) => {
+    if (isStatuslineEnabled()) statusline.observe(event);
+  });
+  pi.on("tool_execution_start", async (event) => {
+    if (isStatuslineEnabled()) statusline.observe(event.args);
+  });
+  pi.on("tool_execution_end", async (event) => {
+    if (isStatuslineEnabled()) statusline.observe(event.result);
+  });
+  pi.on("user_bash", async (event) => {
+    if (isStatuslineEnabled()) statusline.observe(event.command);
   });
   pi.on("agent_start", async () => {
     if (isStatuslineEnabled()) statusline.agentStart();

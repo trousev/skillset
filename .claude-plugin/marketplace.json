@@ -35,6 +35,13 @@
       "tags": ["subagents", "agents", "background", "delegation", "pi"]
     },
     {
+      "name": "btw",
+      "source": "./plugins/btw",
+      "description": "Side-question command /btw for Pi — a separate model instance answers a quick aside with the current conversation as context, without tools and without touching the main session or transcript.",
+      "version": "1.0.0",
+      "tags": ["btw", "side-question", "aside", "pi", "context", "productivity"]
+    },
+    {
       "name": "chrome-devtools",
       "source": "./plugins/chrome-devtools",
       "description": "Chrome DevTools MCP wired to a local browser — chromium by default, chrome as fallback. Resolves the browser path and a confinement-safe persistent profile automatically, so the AI can navigate, screenshot, run JavaScript, and read console and network data instead of guessing.",

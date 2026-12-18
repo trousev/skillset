@@ -11,6 +11,9 @@
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
   },
+  "scripts": {
+    "test": "node --test pi/*.test.ts plugins/subagents/*.test.ts"
+  },
   "pi": {
     "extensions": ["./manager.ts"]
   }
