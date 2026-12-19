@@ -28,7 +28,9 @@ const MAX_RUNNING = 8;
 const MAX_TASKS = 50;
 const MAX_STORED_CHARS = 200_000;
 const MAX_DELIVERED_CHARS = 6_000;
+const MAX_DELIVERED_BATCH_CHARS = 12_000;
 const MAX_RESULT_CHARS = 12_000;
+const DEFAULT_FOLLOW_UP_START_TIMEOUT_MS = 2_000;
 const FINISHED_VISIBLE_MS = 30_000;
 
 type AgentSource = "builtin" | "user" | "project";
@@ -78,6 +80,9 @@ interface Task {
   expiryTimer?: ReturnType<typeof setTimeout>;
   stopRequested?: boolean;
   cleanup?: () => void;
+  resultRead?: boolean;
+  notificationPending?: boolean;
+  notificationDelivered?: boolean;
 }
 
 const TOOL_ALIASES: Record<string, string> = {
@@ -230,7 +235,15 @@ function renderTaskLine(task: Task): string {
 
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, max)}\n\n[truncated: ${text.length - max} chars omitted; use subagent action "result" for the full output]`;
+  const prefix = "\n\n[truncated: ";
+  const suffix = ' chars omitted; use subagent action "result" for the full output]';
+  let cut = Math.max(0, max - prefix.length - suffix.length - String(text.length).length);
+  let omitted = text.length - cut;
+  const digits = String(omitted).length;
+  cut = Math.max(0, max - prefix.length - suffix.length - digits);
+  omitted = text.length - cut;
+  if (prefix.length + suffix.length + String(omitted).length >= max) return text.slice(0, max);
+  return `${text.slice(0, cut)}${prefix}${omitted}${suffix}`;
 }
 
 function formatDuration(ms: number): string {
@@ -302,21 +315,56 @@ function taskOutput(task: Task): string {
   return task.output || "(no output)";
 }
 
-function deliverResult(pi: ExtensionAPI, task: Task): boolean {
-  const header = `[background subagent ${task.id} (${task.agent}) ${task.status}]`;
+function resultHeader(task: Task): string {
+  return `[background subagent ${task.id} (${task.agent}) ${task.status}]`;
+}
+
+function formatResultSection(task: Task, maxBodyChars = MAX_DELIVERED_CHARS): string {
   let body = taskOutput(task);
-  if (task.status === "completed" && body.length > MAX_DELIVERED_CHARS) {
-    body = truncate(body, MAX_DELIVERED_CHARS);
+  if (body.length > maxBodyChars) body = truncate(body, maxBodyChars);
+  return `${resultHeader(task)}\n${body}`;
+}
+
+function buildDeliveryContent(pending: Task[]): string {
+  const separator = "\n\n---\n\n";
+  const full = pending.map((task) => formatResultSection(task)).join(separator);
+  if (full.length <= MAX_DELIVERED_BATCH_CHARS) return full;
+
+  const headersLength = pending.reduce((sum, task) => sum + resultHeader(task).length + 1, 0);
+  const separatorsLength = separator.length * Math.max(0, pending.length - 1);
+  const perTaskBudget = Math.floor(
+    (MAX_DELIVERED_BATCH_CHARS - headersLength - separatorsLength) / pending.length,
+  );
+  const sectionBudget = Math.max(64, Math.min(MAX_DELIVERED_CHARS, perTaskBudget));
+  const balanced = pending
+    .map((task) => formatResultSection(task, sectionBudget))
+    .join(separator);
+  return balanced.length <= MAX_DELIVERED_BATCH_CHARS
+    ? balanced
+    : truncate(balanced, MAX_DELIVERED_BATCH_CHARS);
+}
+
+function buildDeliveryDetails(pending: Task[]) {
+  const taskDetails = pending.map((task) => ({ id: task.id, agent: task.agent, status: task.status }));
+  if (taskDetails.length === 1) {
+    return { tasks: taskDetails, ...taskDetails[0] };
   }
+  return { tasks: taskDetails };
+}
+
+function deliverResults(pi: ExtensionAPI, pending: Task[]): boolean {
+  if (pending.length === 0) return false;
+  const content = buildDeliveryContent(pending);
   try {
     // Pi's sendMessage returns void; synchronous failures throw, while async failures are
     // reported through the extension error channel. A successful call queues a follow-up run.
     pi.sendMessage(
       {
         customType: "subagent-result",
-        content: `${header}\n${body}`,
+        content,
         display: true,
-        details: { id: task.id, agent: task.agent, status: task.status },
+        // Always an object with a tasks array; single-task legacy fields remain for consumers.
+        details: buildDeliveryDetails(pending),
       },
       { deliverAs: "followUp", triggerTurn: true },
     );
@@ -333,6 +381,7 @@ export interface SubagentsPluginDeps {
   writeFileSync?: typeof fs.writeFileSync;
   rmSync?: typeof fs.rmSync;
   herdrStatusOptions?: Partial<HerdrStatusOptions>;
+  followUpStartTimeoutMs?: number;
 }
 
 export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginDeps = {}) {
@@ -349,6 +398,14 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
   let sessionGeneration = 0;
   let shuttingDown = false;
   let registered = false;
+  let mainActive = false;
+  const awaitingFollowUpTaskIds = new Set<string>();
+  let awaitingFollowUpTimer: ReturnType<typeof setTimeout> | undefined;
+  let notificationRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let flushScheduledForGeneration: number | undefined;
+  let latestContext: ExtensionContext | undefined;
+  const followUpStartTimeoutMs =
+    deps.followUpStartTimeoutMs ?? DEFAULT_FOLLOW_UP_START_TIMEOUT_MS;
   const herdrStatus = new HerdrStatusController({
     ...deps.herdrStatusOptions,
     hasRunningTasks: () => hasRunningTasksForGeneration(tasks.values(), sessionGeneration),
@@ -371,6 +428,178 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
     task.notify = notify;
     task.stopRequested = true;
     if (task.status === "running") killProcess(task);
+  }
+
+  function isMainBusy(): boolean {
+    if (mainActive) return true;
+    const ctx = latestContext;
+    if (ctx && typeof ctx.isIdle === "function") {
+      try {
+        return !ctx.isIdle();
+      } catch {
+        // Fall back to tracked lifecycle state if the context is stale.
+      }
+    }
+    return false;
+  }
+
+  function hasPendingNotifications(): boolean {
+    for (const task of tasks.values()) {
+      if (
+        task.generation === sessionGeneration &&
+        task.background &&
+        task.notify &&
+        task.status !== "running" &&
+        task.notificationPending &&
+        !task.notificationDelivered &&
+        !task.resultRead
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isAwaitingFollowUpStart(): boolean {
+    return awaitingFollowUpTaskIds.size > 0;
+  }
+
+  function followUpStillExpected(): boolean {
+    return isAwaitingFollowUpStart() || hasPendingNotifications();
+  }
+
+  function clearAwaitingFollowUpTimer(): void {
+    if (awaitingFollowUpTimer) {
+      clearTimeout(awaitingFollowUpTimer);
+      awaitingFollowUpTimer = undefined;
+    }
+  }
+
+  function resetAwaitingFollowUpStart(): void {
+    awaitingFollowUpTaskIds.clear();
+    clearAwaitingFollowUpTimer();
+  }
+
+  function confirmAwaitingFollowUpStart(): void {
+    for (const id of awaitingFollowUpTaskIds) {
+      const task = tasks.get(id);
+      if (!task || task.generation !== sessionGeneration) continue;
+      task.notificationPending = false;
+      task.notificationDelivered = true;
+    }
+    resetAwaitingFollowUpStart();
+  }
+
+  function revertAwaitingFollowUpToPending(): void {
+    const ids = Array.from(awaitingFollowUpTaskIds);
+    resetAwaitingFollowUpStart();
+    for (const id of ids) {
+      const task = tasks.get(id);
+      if (!task || task.generation !== sessionGeneration) continue;
+      if (task.resultRead) {
+        task.notificationPending = false;
+        continue;
+      }
+      if (task.notificationDelivered) continue;
+      task.notificationPending = true;
+    }
+  }
+
+  function clearNotificationRetry(): void {
+    if (notificationRetryTimer) {
+      clearTimeout(notificationRetryTimer);
+      notificationRetryTimer = undefined;
+    }
+  }
+
+  function scheduleAwaitingFollowUpStartTimeout(): void {
+    if (awaitingFollowUpTimer) clearTimeout(awaitingFollowUpTimer);
+    const generation = sessionGeneration;
+    awaitingFollowUpTimer = setTimeout(() => {
+      awaitingFollowUpTimer = undefined;
+      if (shuttingDown || generation !== sessionGeneration || !isAwaitingFollowUpStart()) return;
+      if (isMainBusy()) {
+        // A run or compaction is still starting. Keep the sent notifications awaiting
+        // confirmation so they are not re-sent; re-arm in case the session goes idle
+        // without ever emitting agent_start.
+        herdrStatus.onTasksChanged({ followUpRequested: followUpStillExpected() });
+        scheduleAwaitingFollowUpStartTimeout();
+        return;
+      }
+      revertAwaitingFollowUpToPending();
+      if (hasPendingNotifications()) {
+        flushPendingNotifications();
+      } else {
+        herdrStatus.onTasksChanged({ followUpRequested: false });
+      }
+    }, followUpStartTimeoutMs);
+    awaitingFollowUpTimer.unref?.();
+  }
+
+  function scheduleNotificationRetry(): void {
+    if (shuttingDown || notificationRetryTimer) return;
+    const generation = sessionGeneration;
+    notificationRetryTimer = setTimeout(() => {
+      notificationRetryTimer = undefined;
+      if (shuttingDown || generation !== sessionGeneration) return;
+      if (isAwaitingFollowUpStart() || !hasPendingNotifications()) return;
+      if (mainActive) return;
+      if (isMainBusy()) {
+        scheduleNotificationRetry();
+        return;
+      }
+      flushPendingNotifications();
+    }, followUpStartTimeoutMs);
+    notificationRetryTimer.unref?.();
+  }
+
+  function flushPendingNotifications(): boolean {
+    if (shuttingDown || isMainBusy() || isAwaitingFollowUpStart()) return false;
+    const pending = Array.from(tasks.values()).filter(
+      (task) =>
+        task.generation === sessionGeneration &&
+        task.background &&
+        task.notify &&
+        task.status !== "running" &&
+        task.notificationPending &&
+        !task.notificationDelivered &&
+        !task.resultRead,
+    );
+    if (pending.length === 0) return false;
+    const sent = deliverResults(pi, pending);
+    if (sent) {
+      clearNotificationRetry();
+      // Pi's sendMessage is fire-and-forget. Keep notifications pending until the
+      // follow-up run actually starts; if it never starts, timeout reverts and retries.
+      for (const task of pending) awaitingFollowUpTaskIds.add(task.id);
+      scheduleAwaitingFollowUpStartTimeout();
+      pruneTasks();
+      herdrStatus.onTasksChanged({ followUpRequested: true });
+    } else {
+      // Keep notifications pending for a later safe flush.
+      scheduleNotificationRetry();
+      herdrStatus.onTasksChanged({ followUpRequested: followUpStillExpected() });
+    }
+    return sent;
+  }
+
+  function scheduleNotificationFlush(): void {
+    if (shuttingDown) return;
+    if (flushScheduledForGeneration === sessionGeneration) return;
+    const generation = sessionGeneration;
+    flushScheduledForGeneration = generation;
+    queueMicrotask(() => {
+      if (flushScheduledForGeneration === generation) flushScheduledForGeneration = undefined;
+      if (shuttingDown || generation !== sessionGeneration) return;
+      if (isMainBusy()) {
+        // A run or compaction can claim the session before this microtask runs.
+        // An active main run will flush on agent_settled; otherwise retry until idle.
+        if (!mainActive) scheduleNotificationRetry();
+        return;
+      }
+      if (isAwaitingFollowUpStart()) return;
+      flushPendingNotifications();
+    });
   }
 
   let activeCtx: ExtensionContext | undefined;
@@ -531,11 +760,20 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
             }
           }
 
-          let followUpRequested = false;
           if (task.background && task.notify) {
-            followUpRequested = deliverResult(pi, task);
+            task.notificationPending = true;
+            if (!isMainBusy() && !isAwaitingFollowUpStart()) {
+              scheduleNotificationFlush();
+            } else if (!mainActive && isMainBusy()) {
+              // Session is busy before agent_start (e.g. compaction); retry if no event follows.
+              scheduleNotificationRetry();
+            }
+            // If the main run is active or another follow-up was just queued, keep this
+            // notification pending until a safe idle point (the next agent_settled).
+            herdrStatus.onTasksChanged({ followUpRequested: followUpStillExpected() });
+          } else {
+            herdrStatus.onTasksChanged({ followUpRequested: followUpStillExpected() });
           }
-          herdrStatus.onTasksChanged({ followUpRequested });
         }
         resolve();
       };
@@ -649,11 +887,30 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
 
   function pruneTasks(): void {
     if (tasks.size <= MAX_TASKS) return;
-    for (const [id, task] of tasks) {
-      if (task.status === "running") continue;
-      if (task.expiryTimer) clearTimeout(task.expiryTimer);
+    const removeTask = (id: string, task: Task) => {
+      if (task.expiryTimer) {
+        clearTimeout(task.expiryTimer);
+        task.expiryTimer = undefined;
+      }
       tasks.delete(id);
+    };
+    // Prune oldest finished non-pending tasks first.
+    for (const [id, task] of tasks) {
       if (tasks.size <= MAX_TASKS) break;
+      if (task.status === "running") continue;
+      if (task.notificationPending) continue;
+      removeTask(id, task);
+    }
+    // Hard cap: if pending notifications alone exceed MAX_TASKS, drop oldest pending tasks.
+    for (const [id, task] of tasks) {
+      if (tasks.size <= MAX_TASKS) break;
+      if (task.status === "running") continue;
+      removeTask(id, task);
+    }
+    // Defensive final cap: task creation is bounded by MAX_RUNNING, but never exceed MAX_TASKS.
+    for (const [id, task] of tasks) {
+      if (tasks.size <= MAX_TASKS) break;
+      removeTask(id, task);
     }
   }
 
@@ -693,6 +950,7 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
       }),
 
       async execute(_toolCallId, params, signal, _onUpdate, toolCtx) {
+        if (toolCtx) latestContext = toolCtx;
         const action = params.action ?? "run";
 
         if (action === "status") {
@@ -720,6 +978,14 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
           const task = tasks.get(params.id);
           if (!task) {
             return { content: [{ type: "text", text: `Unknown task id: ${params.id}` }], details: {} };
+          }
+          if (task.status !== "running") {
+            task.resultRead = true;
+            task.notificationPending = false;
+            pruneTasks();
+            if (task.generation === sessionGeneration && !shuttingDown) {
+              herdrStatus.onTasksChanged({ followUpRequested: followUpStillExpected() });
+            }
           }
           return {
             content: [{ type: "text", text: truncate(taskOutput(task), MAX_RESULT_CHARS) }],
@@ -845,9 +1111,31 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
     });
   }
 
+  pi.on("before_agent_start", async (_event, ctx) => {
+    if (ctx) latestContext = ctx;
+    confirmAwaitingFollowUpStart();
+  });
+
+  pi.on("agent_start", async (_event, ctx) => {
+    if (ctx) latestContext = ctx;
+    mainActive = true;
+    confirmAwaitingFollowUpStart();
+  });
+
+  pi.on("agent_settled", async (_event, ctx) => {
+    if (ctx) latestContext = ctx;
+    mainActive = false;
+    flushPendingNotifications();
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     sessionGeneration++;
     shuttingDown = false;
+    mainActive = false;
+    resetAwaitingFollowUpStart();
+    clearNotificationRetry();
+    flushScheduledForGeneration = undefined;
+    latestContext = ctx;
     // Kill any children left over from a previous session and start with a fresh task list.
     for (const task of tasks.values()) {
       if (task.expiryTimer) {
@@ -873,6 +1161,11 @@ export default function subagentsPlugin(pi: ExtensionAPI, deps: SubagentsPluginD
   pi.on("session_shutdown", async () => {
     sessionGeneration++;
     shuttingDown = true;
+    mainActive = false;
+    resetAwaitingFollowUpStart();
+    clearNotificationRetry();
+    flushScheduledForGeneration = undefined;
+    latestContext = undefined;
     if (widgetTimer) {
       clearInterval(widgetTimer);
       widgetTimer = undefined;

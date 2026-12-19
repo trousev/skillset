@@ -321,6 +321,25 @@ test("requested follow-up suppresses the resting state until agent_start arrives
   assert.equal(h.reports.includes("done"), false);
 });
 
+test("explicit followUpRequested false clears pending follow-up and restores resting state promptly", () => {
+  const h = createHarness({ running: 1 });
+  h.controller.onAgentStart();
+  h.controller.onAgentSettled(false);
+  h.flushImmediate();
+  h.setRunning(0);
+  h.controller.onTasksChanged({ followUpRequested: true });
+  h.flushImmediate();
+  assert.equal(h.reports.includes("done"), false);
+  assert.equal(h.pendingTimeouts(), 1);
+
+  h.controller.onTasksChanged({ followUpRequested: false });
+  assert.equal(h.reports.at(-1), "done");
+  assert.equal(h.pendingTimers(), 0);
+  h.flushAllTimeouts();
+  h.tickIntervals();
+  assert.equal(h.reports.at(-1), "done");
+});
+
 test("follow-up fallback restores the saved resting state if no turn starts", () => {
   const h = createHarness({ running: 1 });
   h.controller.onAgentStart();
