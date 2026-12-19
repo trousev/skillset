@@ -256,11 +256,16 @@ export class HerdrStatusController {
 
     const running = this.hasRunningTasks();
     const followUpRequested = options.followUpRequested === true;
+    if (options.followUpRequested === false && this.followUpPending) {
+      this.followUpPending = false;
+      this.cancelFollowUpFallback();
+    }
     this.cancelPending();
 
     if (running) {
       if (followUpRequested) {
         this.followUpPending = true;
+        this.cancelFollowUpFallback();
         this.scheduleFollowUpFallback();
       }
       this.startWatchdog();
@@ -272,6 +277,7 @@ export class HerdrStatusController {
       this.followUpPending = true;
       this.stopWatchdog();
       this.scheduleWorkingOverride();
+      this.cancelFollowUpFallback();
       this.scheduleFollowUpFallback();
       return;
     }
