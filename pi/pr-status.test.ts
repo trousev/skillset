@@ -179,11 +179,22 @@ test("computePrColor maps checks, conflicts, reviews and approvals", () => {
     ),
     "purple",
   );
-  // Closed/draft/BLOCKED/UNSTABLE states never render as green.
+  // Closed/draft/UNSTABLE states never render as green.
   assert.equal(computePrColor(status({ state: "CLOSED" })), "red");
   assert.equal(computePrColor(status({ isDraft: true, reviewDecision: "APPROVED" })), "yellow");
-  assert.equal(computePrColor(status({ mergeStateStatus: "BLOCKED" })), "red");
   assert.equal(computePrColor(status({ mergeStateStatus: "UNSTABLE" })), "yellow");
+
+  // BLOCKED alone is not an error: pending checks stay yellow, green checks stay green.
+  assert.equal(
+    computePrColor(
+      status({
+        mergeStateStatus: "BLOCKED",
+        statusCheckRollup: [...GREEN_CHECKS, { __typename: "CheckRun", status: "IN_PROGRESS" }],
+      }),
+    ),
+    "yellow",
+  );
+  assert.equal(computePrColor(status({ mergeStateStatus: "BLOCKED" })), "lightGreen");
 
   // Explicitly typed human accounts ending in -bot still count as human.
   assert.equal(
