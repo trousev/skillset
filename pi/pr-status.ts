@@ -253,8 +253,8 @@ function hasHumanApproval(data: PrStatusData, reviews: PrReview[]): boolean {
 
 /**
  * Compute PR color from `gh pr view` JSON.
- * Priority: merged -> purple, failing checks / conflict / request changes -> red,
- * in-progress checks -> yellow, all checks green -> light green,
+ * Priority: merged -> purple, failing checks / conflict / request changes / closed -> red,
+ * in-progress checks (including BLOCKED with pending checks) -> yellow, all checks green -> light green,
  * all green + human approval -> dark green, otherwise blue.
  */
 export function computePrColor(data: PrStatusData): PrColor {
@@ -269,12 +269,7 @@ export function computePrColor(data: PrStatusData): PrColor {
   const changesRequested = hasChangesRequested(data, reviews);
 
   if (checks.some((check) => check === "fail")) return "red";
-  if (
-    conflict ||
-    changesRequested ||
-    mergeState === "BLOCKED" ||
-    state === "CLOSED"
-  ) {
+  if (conflict || changesRequested || state === "CLOSED") {
     return "red";
   }
   if (checks.some((check) => check === "pending")) return "yellow";
